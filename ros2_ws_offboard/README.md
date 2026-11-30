@@ -1,11 +1,21 @@
-# Off-board Workspace (GPU machine)
+# Off-board Workspace (3DGS)
 
-Home of the compute-heavy, off-board half of the project: the online 3DGS
-mapper, the per-Gaussian uncertainty estimator, and next-best-view selection.
-It receives posed RGB-D keyframes from the rover's `keyframe_bridge`
-(`/keyframe/{color,depth,pose}`) and returns next-best-view goals to Nav2 on the
-rover. **Empty until that pipeline lands**; `scripts/build.sh offboard` is a
-no-op until then.
+Home of the compute-heavy, off-board half of the project: the 3DGS mapper, the
+per-Gaussian uncertainty estimator, next-best-view selection, and the offline
+retrain pipeline that produces the benchmark metrics. Design:
+[docs/3dgs_design.md](../docs/3dgs_design.md).
+
+| Path | What |
+|---|---|
+| [`src/gs_explore/`](src/gs_explore/README.md) | The package: mapper, GauSS-MI scoring, planning session, `export` / `align` / `retrain` / `replay` CLI, CPU test suite |
+| `docker/Dockerfile.retrain` | NRP image (PyTorch + compiled gsplat + gs_explore), no ROS |
+| `deploy/nrp/` | NRP Job template and `nrp.env` settings; submit with `scripts/nrp_retrain.sh` |
+
+`scripts/build.sh offboard` builds `gs_explore` as an `ament_python` package. Its
+Python dependencies (PyTorch, gsplat, rosbags, ...) are installed with pip; see the
+package README. There is no off-board GPU machine (2026-11-23): retrains run on NRP,
+and where the live mapper runs is still open (design §4.6). Until then the planner
+runs over recorded runs with `python -m gs_explore replay`.
 
 Everything else runs on the Jetson in `../ros2_ws`: sensors, EKF, slam_toolbox,
 the full Nav2 stack and `frontier_explorer` (see

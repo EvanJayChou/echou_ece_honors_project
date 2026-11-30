@@ -1,0 +1,417 @@
+"""Config schema, loading and validation (docs/3dgs_design.md §8).
+
+One YAML per mode (`online`, `offline`). Loading is strict: unknown keys, wrong types
+and sections missing for the mode are errors, so a typo can't silently fall back to a
+default. Strings may reference environment variables as ${NAME}; an unset variable is
+an error. Paths never live in configs; they come from the command line.
+
+The sha256 of the file's bytes is the config's identity: it is written next to every
+result, and results with different hashes are never compared.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import os
+import re
+import types
+import typing
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Optional, Union
+
+import yaml
+
+SCHEMA_VERSION = 1
+MODES = ('online', 'offline')
+
+
+class ConfigError(ValueError):
+    """Raised for any invalid config: the message names the offending key."""
+
+
+# ── Sections ───────────────────────────────────────────────────────────────────
+
+@dataclass
+class DevicesCfg:
+    train: str = 'cuda:0'
+    score: Optional[str] = None          # online only; None = same as train
+
+
+@dataclass
+class CameraCfg:
+    depth_scale: float = 0.001           # 16UC1 millimeters -> meters
+    depth_min_m: float = 0.3
+    depth_max_m: float = 6.0
+    image_downscale: int = 1
+
+
+@dataclass
+class KeyframeCfg:
+    """The one keyframe rule (core/keyframes.py), shared by both modes and all arms."""
+    min_translation_m: float = 0.15
+    min_rotation_rad: float = 0.20
+    min_laplacian_var: Optional[float] = None   # reject blurrier frames; None = off
+
+
+@dataclass
+class InitCfg:
+    source: str = 'depth'
+    pixel_stride: int = 8
+    opacity: float = 0.1
+
+
+@dataclass
+class ModelCfg:
+    sh_degree: int = 0
+    init: InitCfg = field(default_factory=InitCfg)
+    max_gaussians: int = 1_000_000
+
+
+@dataclass
+class StrategyCfg:
+    type: str = 'mcmc'                   # mcmc | default | none
+    params: dict = field(default_factory=dict)   # passed to gsplat's strategy dataclass
+    opacity_reg: float = 0.01            # MCMC regularizers (ignored otherwise)
+    scale_reg: float = 0.01
+
+
+@dataclass
+class LrCfg:
+    means: float = 1.6e-4                # multiplied by the scene scale
+    means_final_factor: float = 0.01     # offline exponential decay target; online: constant
+    scales: float = 5e-3
+    quats: float = 1e-3
+    opacities: float = 5e-2
+    sh0: float = 2.5e-3
+    shN: float = 1.25e-4
+
+
+@dataclass
+class LossCfg:
+    lambda_dssim: float = 0.2
+    lambda_depth: float = 0.0
+
+
+@dataclass
+class WindowCfg:
+    recent_keyframes: int = 20
+    random_fraction: float = 0.5
+
+
+@dataclass
+class TrainCfg:
+    iters: Optional[int] = None                  # offline: fixed budget
+    wall_clock_limit_s: Optional[float] = None   # offline: exceeding it FAILS the run
+    iters_per_cycle: Optional[int] = None        # online
+    cycle_time_limit_s: Optional[float] = None   # online: cycle stops early, logged
+    window: Optional[WindowCfg] = None           # online keyframe sampling
+    scene_scale: Union[str, float] = 'auto'      # 'auto' (from camera spread) or meters
+    sh_degree_interval: int = 1000
+    packed: bool = False
+    deterministic: bool = True
+    loss: LossCfg = field(default_factory=LossCfg)
+    lr: LrCfg = field(default_factory=LrCfg)
+
+
+@dataclass
+class UncertaintyCfg:
+    """GauSS-MI-style reliability (core/uncertainty.py). Defaults: the authors' code."""
+    method: str = 'gaussmi'
+    lambda_L: float = 1.7
+    lambda_T: float = 10.0               # paper Table II says 7.0; released code uses 10.0
+    loss_rgb_weight: float = 0.95        # lambda_c in Eq 9
+    min_loss: float = 1e-4               # floor on lambda_L * L before the log
+    logodds_clip: float = 10.0
+    touch_min_weight: float = 5.0        # min summed blending weight for an update
+    render_downscale: int = 4            # candidate rendering resolution divisor
+    done_prob: float = 0.7               # tau
+    done_fraction: float = 0.75          # phi
+    done_smoothing: float = 0.95
+
+
+@dataclass
+class PlannerCfg:
+    publish_goals: bool = True           # false in the frontier arm: score and log only
+    grid_resolution_m: float = 0.05
+    grid_extent_m: float = 30.0          # square grid side, centered on the first pose
+    obstacle_band_m: list = field(default_factory=lambda: [0.05, 0.6])   # above base z
+    depth_stride: int = 8                # depth pixels per grid ray (each direction)
+    footprint_inflation_m: float = 0.35
+    candidate_spacing_m: float = 0.5
+    headings: int = 8
+    min_goal_separation_m: float = 0.7
+    max_candidates: int = 400
+    score_batch: int = 16                # candidate views rendered per gsplat call
+    info_weight: float = 1.0             # w_I
+    distance_weight: float = 0.0         # w_J, per meter of path
+
+
+@dataclass
+class MissionCfg:
+    time_budget_s: float = 600.0
+    max_cycles: Optional[int] = None
+
+
+@dataclass
+class OnlineCfg:
+    snapshot_every_cycles: int = 5
+
+
+@dataclass
+class ReplayCfg:
+    cycle_period_s: float = 30.0         # recorded seconds between planning cycles
+
+
+@dataclass
+class RosCfg:
+    keyframe_color: str = '/keyframe/color'
+    keyframe_depth: str = '/keyframe/depth'
+    keyframe_pose: str = '/keyframe/pose'
+    keyframe_camera_info: str = '/keyframe/camera_info'
+    goal_topic: str = '/exploration/viewpoint_goal'
+    status_topic: str = '/exploration/status'
+    cycle_topic: str = '/gs_explore/cycle'
+    frame_id: str = 'map'
+
+
+@dataclass
+class ExportCfg:
+    color_topic: str = '/oakd/color/image_raw'
+    depth_topic: str = '/oakd/depth/image_raw'
+    camera_info_topic: str = '/oakd/color/camera_info'
+    lidar_topic: str = '/livox/lidar'
+    mission_topic: str = '/mission/control'
+    lidar_frame: str = 'livox_frame'     # GLIM's lidar is this physical sensor
+    base_frame: str = 'base_link'
+    max_pose_gap_s: float = 0.15
+    rgb_format: str = 'png'              # png (lossless) | jpg
+    map_every_n_scans: int = 5
+    map_voxel_m: float = 0.05
+    lidar_min_range_m: float = 0.3
+    lidar_max_range_m: float = 20.0
+
+
+@dataclass
+class AlignCfg:
+    voxel_m: float = 0.05
+    max_correspondence_m: float = 0.3
+    iterations: int = 60
+    normal_neighbors: int = 20
+    min_fitness: float = 0.6
+    max_rmse_m: float = 0.05
+
+
+@dataclass
+class HeldoutCfg:
+    min_translation_m: float = 0.3
+    min_rotation_rad: float = 0.3
+    max_views: int = 80
+    min_laplacian_var: Optional[float] = None
+
+
+@dataclass
+class CoverageCfg:
+    voxel_m: float = 0.05
+    surface_dist_m: float = 0.05
+    min_opacity: float = 0.5
+    depth_stride: int = 8                # depth pixels per observed-coverage sample
+    room_bounds: Optional[list] = None   # [xmin, ymin, zmin, xmax, ymax, zmax], held-out frame
+
+
+@dataclass
+class EvalCfg:
+    heldout: HeldoutCfg = field(default_factory=HeldoutCfg)
+    pose_refine_iters: int = 200
+    pose_refine_lr: float = 1e-3
+    metrics: list = field(default_factory=lambda: ['psnr', 'ssim', 'lpips'])
+    lpips_net: str = 'alex'
+    coverage: CoverageCfg = field(default_factory=CoverageCfg)
+    save_renders: bool = False
+
+
+@dataclass
+class Config:
+    schema_version: int
+    mode: str
+    seed: int = 0
+    devices: DevicesCfg = field(default_factory=DevicesCfg)
+    camera: CameraCfg = field(default_factory=CameraCfg)
+    keyframes: KeyframeCfg = field(default_factory=KeyframeCfg)
+    model: ModelCfg = field(default_factory=ModelCfg)
+    strategy: StrategyCfg = field(default_factory=StrategyCfg)
+    train: TrainCfg = field(default_factory=TrainCfg)
+    # online
+    uncertainty: Optional[UncertaintyCfg] = None
+    planner: Optional[PlannerCfg] = None
+    mission: Optional[MissionCfg] = None
+    online: Optional[OnlineCfg] = None
+    replay: Optional[ReplayCfg] = None
+    ros: Optional[RosCfg] = None
+    # offline
+    export: Optional[ExportCfg] = None
+    align: Optional[AlignCfg] = None
+    eval: Optional[EvalCfg] = None
+    # not from YAML
+    source_path: Optional[str] = None
+    sha256: Optional[str] = None
+
+    def to_dict(self) -> dict:
+        d = dataclasses.asdict(self)
+        d.pop('source_path', None)
+        d.pop('sha256', None)
+        return d
+
+
+_REQUIRED = {
+    'online': ('uncertainty', 'planner', 'mission'),
+    'offline': ('export', 'align', 'eval'),
+}
+_NOT_FROM_YAML = {'source_path', 'sha256'}
+
+
+# ── Loading ────────────────────────────────────────────────────────────────────
+
+_ENV_RE = re.compile(r'\$\{([A-Za-z_][A-Za-z0-9_]*)\}')
+
+
+def _expand_env(value: Any, where: str) -> Any:
+    if isinstance(value, str):
+        def sub(m: re.Match) -> str:
+            name = m.group(1)
+            if name not in os.environ:
+                raise ConfigError(f'{where}: environment variable ${{{name}}} is not set')
+            return os.environ[name]
+        return _ENV_RE.sub(sub, value)
+    if isinstance(value, list):
+        return [_expand_env(v, f'{where}[{i}]') for i, v in enumerate(value)]
+    if isinstance(value, dict):
+        return {k: _expand_env(v, f'{where}.{k}') for k, v in value.items()}
+    return value
+
+
+def _strip_optional(tp: Any) -> tuple[Any, bool]:
+    origin = typing.get_origin(tp)
+    if origin in (Union, types.UnionType):
+        args = [a for a in typing.get_args(tp) if a is not type(None)]
+        optional = len(args) < len(typing.get_args(tp))
+        if len(args) == 1:
+            return args[0], optional
+        return Union[tuple(args)], optional
+    return tp, False
+
+
+def _coerce(value: Any, tp: Any, where: str) -> Any:
+    tp, optional = _strip_optional(tp)
+    if value is None:
+        if optional:
+            return None
+        raise ConfigError(f'{where}: must not be null')
+    if dataclasses.is_dataclass(tp):
+        return _build(tp, value, where)
+    origin = typing.get_origin(tp)
+    if origin is Union:                       # e.g. Union[str, float]
+        for arg in typing.get_args(tp):
+            try:
+                return _coerce(value, arg, where)
+            except ConfigError:
+                continue
+        raise ConfigError(f'{where}: {value!r} does not match {tp}')
+    if tp is bool:
+        if not isinstance(value, bool):
+            raise ConfigError(f'{where}: expected true/false, got {value!r}')
+        return value
+    if tp is int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ConfigError(f'{where}: expected an integer, got {value!r}')
+        return value
+    if tp is float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ConfigError(f'{where}: expected a number, got {value!r}')
+        return float(value)
+    if tp is str:
+        if not isinstance(value, str):
+            raise ConfigError(f'{where}: expected a string, got {value!r}')
+        return value
+    if tp in (list, dict) or origin in (list, dict):
+        base = origin or tp
+        if not isinstance(value, base):
+            raise ConfigError(f'{where}: expected a {base.__name__}, got {value!r}')
+        return value
+    raise ConfigError(f'{where}: unsupported type {tp}')  # pragma: no cover
+
+
+def _build(cls: type, data: Any, where: str) -> Any:
+    if not isinstance(data, dict):
+        raise ConfigError(f'{where}: expected a mapping, got {data!r}')
+    hints = typing.get_type_hints(cls)
+    names = {f.name for f in dataclasses.fields(cls)} - _NOT_FROM_YAML
+    unknown = sorted(set(data) - names)
+    if unknown:
+        raise ConfigError(f'{where}: unknown key(s) {unknown}; valid: {sorted(names)}')
+    kwargs = {}
+    for f in dataclasses.fields(cls):
+        if f.name in data:
+            kwargs[f.name] = _coerce(data[f.name], hints[f.name], f'{where}.{f.name}')
+        elif f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING:
+            raise ConfigError(f'{where}: missing required key {f.name!r}')
+    return cls(**kwargs)
+
+
+def _validate(cfg: Config) -> None:
+    if cfg.schema_version != SCHEMA_VERSION:
+        raise ConfigError(f'schema_version {cfg.schema_version} != supported {SCHEMA_VERSION}')
+    if cfg.mode not in MODES:
+        raise ConfigError(f'mode must be one of {MODES}, got {cfg.mode!r}')
+    for section in _REQUIRED[cfg.mode]:
+        if getattr(cfg, section) is None:
+            raise ConfigError(f'mode {cfg.mode!r} requires section {section!r}')
+    t = cfg.train
+    if cfg.mode == 'offline':
+        if not t.iters or t.iters <= 0:
+            raise ConfigError('offline mode requires train.iters > 0')
+        if t.wall_clock_limit_s is None:
+            raise ConfigError('offline mode requires train.wall_clock_limit_s')
+    else:
+        if not t.iters_per_cycle or t.iters_per_cycle <= 0:
+            raise ConfigError('online mode requires train.iters_per_cycle > 0')
+    if isinstance(t.scene_scale, str) and t.scene_scale != 'auto':
+        raise ConfigError("train.scene_scale must be 'auto' or a number")
+    if cfg.strategy.type not in ('mcmc', 'default', 'none'):
+        raise ConfigError("strategy.type must be 'mcmc', 'default' or 'none'")
+    if cfg.model.sh_degree < 0 or cfg.model.sh_degree > 4:
+        raise ConfigError('model.sh_degree must be in 0..4')
+    if cfg.camera.image_downscale < 1:
+        raise ConfigError('camera.image_downscale must be >= 1')
+    if cfg.uncertainty is not None and cfg.uncertainty.method != 'gaussmi':
+        raise ConfigError("uncertainty.method: only 'gaussmi' is implemented")
+    if cfg.planner is not None and len(cfg.planner.obstacle_band_m) != 2:
+        raise ConfigError('planner.obstacle_band_m must be [low, high]')
+    if cfg.eval is not None:
+        bad = set(cfg.eval.metrics) - {'psnr', 'ssim', 'lpips'}
+        if bad:
+            raise ConfigError(f'eval.metrics: unknown {sorted(bad)}')
+        rb = cfg.eval.coverage.room_bounds
+        if rb is not None and len(rb) != 6:
+            raise ConfigError('eval.coverage.room_bounds must have 6 numbers')
+    if cfg.export is not None and cfg.export.rgb_format not in ('png', 'jpg'):
+        raise ConfigError("export.rgb_format must be 'png' or 'jpg'")
+
+
+def load_config(path: Union[str, Path], expect_mode: Optional[str] = None) -> Config:
+    """Load, validate and fingerprint a config file."""
+    path = Path(path)
+    raw = path.read_bytes()
+    try:
+        data = yaml.safe_load(raw)
+    except yaml.YAMLError as exc:
+        raise ConfigError(f'{path}: invalid YAML: {exc}') from exc
+    data = _expand_env(data, 'config')
+    cfg = _build(Config, data, 'config')
+    _validate(cfg)
+    if expect_mode is not None and cfg.mode != expect_mode:
+        raise ConfigError(f'{path}: expected mode {expect_mode!r}, got {cfg.mode!r}')
+    cfg.source_path = str(path)
+    cfg.sha256 = hashlib.sha256(raw).hexdigest()
+    return cfg

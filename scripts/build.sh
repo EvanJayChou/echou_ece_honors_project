@@ -4,7 +4,7 @@
 # Usage:
 #   scripts/build.sh onboard          packages the rover stack needs (default)
 #   scripts/build.sh onboard --all    every package in ros2_ws/src
-#   scripts/build.sh offboard         ros2_ws_offboard (3DGS pipeline; empty until it lands)
+#   scripts/build.sh offboard         ros2_ws_offboard (gs_explore; pip deps per its README)
 #   scripts/build.sh onboard --clean  wipe build/ install/ log/ first
 #   scripts/build.sh onboard --no-symlink   copy files into install/ (Docker image builds;
 #                                           lets build/ be deleted afterwards)

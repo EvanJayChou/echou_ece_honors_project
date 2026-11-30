@@ -1,5 +1,6 @@
 # NRP (Nautilus) offline retrain: one Indexed Job per run package, one pod per seed.
-# Design: docs/3dgs_design.md §6.2. TEMPLATE: the gs-explore CLI and image don't exist yet.
+# Design: docs/3dgs_design.md §6.2. Image: ros2_ws_offboard/docker/Dockerfile.retrain;
+# command: ros2_ws_offboard/src/gs_explore (python -m gs_explore retrain).
 #
 # Don't apply this file by hand. Configure ros2_ws_offboard/deploy/nrp/nrp.env (copy
 # nrp.env.example), then submit with scripts/nrp_retrain.sh, which fills the ${VARS},
@@ -56,10 +57,11 @@ spec:
               value: ":4096:8"
             - name: PYTHONUNBUFFERED
               value: "1"
-          # Exits 0 immediately if <out>/DONE exists (idempotent re-submit);
-          # writes to <out>.tmp and renames on success.
-          command: ["gs-explore", "retrain"]
+          # Exits 0 immediately if <out>/seed_<s>/DONE exists (idempotent re-submit);
+          # writes to seed_<s>.tmp and renames on success. Exit 3 = wall-clock limit hit.
+          command: ["python", "-m", "gs_explore"]
           args:
+            - retrain
             - --config=/config/offline.yaml
             - --run=/data/runs/${RUN_ID}
             - --heldout=/data/runs/${HELDOUT_ID}
