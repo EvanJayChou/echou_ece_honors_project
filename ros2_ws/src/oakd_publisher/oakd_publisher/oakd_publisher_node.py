@@ -6,6 +6,7 @@ import numpy as np
 import rclpy
 from builtin_interfaces.msg import Time
 from cv_bridge import CvBridge
+from rcl_interfaces.msg import ParameterDescriptor
 from rclpy.node import Node
 from sensor_msgs.msg import CameraInfo, Image, Imu
 
@@ -16,6 +17,14 @@ _R_LINK_FROM_OPTICAL = np.array([
     [-1.0, 0.0, 0.0],
     [0.0, -1.0, 0.0],
 ])
+
+# depthai 3.11 normalizes IR intensity 0-1 to these currents (Device docstrings).
+_IR_DOT_MAX_MA = 1200.0
+_IR_FLOOD_MAX_MA = 1500.0
+
+# Float parameters accept integer overrides too (fps:=5, not only fps:=5.0);
+# rclpy otherwise rejects an INTEGER for a DOUBLE-declared parameter.
+_NUMERIC = ParameterDescriptor(dynamic_typing=True)
 
 _GYRO_COV = 0.02 ** 2    # (rad/s)^2 — post-bias-removal noise on a stationary rover
 _ACCEL_COV = 0.2 ** 2    # (m/s^2)^2 — drivetrain vibration dominates
@@ -59,12 +68,15 @@ class OakdPublisherNode(Node):
         super().__init__('oakd_publisher_node')
 
         self.declare_parameter('camera_frame', 'oakd_camera_optical_frame')
-        # 720p for 3DGS keyframes (the Pi 5 ran 640x480). Frame rate stays at
-        # 15 Hz: keyframe_bridge only republishes on motion, and every raw frame
-        # is ~2.7 MB color + 1.8 MB depth through the middleware.
+        # 720p for 3DGS keyframes (the Pi 5 ran 640x480). Every raw frame is
+        # ~2.7 MB color + 1.8 MB depth through the middleware. 10 Hz because the
+        # OAK-D sits behind the rover's USB 2.0 hub: aligned 1280x720 RGB-D
+        # tops out at ~12 Hz on USB 2 (measured 2026-11-23); 15 Hz needs USB 3.
+        # keyframe_bridge only republishes on motion, so 10 Hz is plenty.
+        # Benchmark sessions run fps:=5 (docs/3dgs_design.md §5.1).
         self.declare_parameter('rgb_width', 1280)
         self.declare_parameter('rgb_height', 720)
-        self.declare_parameter('fps', 15.0)
+        self.declare_parameter('fps', 10.0, _NUMERIC)
         # Stereo input size. 640x400 is the OV9282 mono pair's native 2x2-binned
         # mode (full sensor is 1280x800). Depth is then aligned and scaled to
         # the color resolution on the device.
@@ -80,12 +92,17 @@ class OakdPublisherNode(Node):
         self.declare_parameter('rgb_exposure_us', 0)
         self.declare_parameter('rgb_iso', 400)
         self.declare_parameter('rgb_white_balance_k', 0)
+        # While exposure or white balance is auto, log the camera's current
+        # exposure time, ISO and color temperature this often (s; 0 = off), so
+        # the settled values can be copied into the three parameters above
+        # (docs/3dgs_design.md §7.2).
+        self.declare_parameter('exposure_log_period_s', 1.0, _NUMERIC)
         # OAK-D Pro adds an active IR stereo pair (dot projector + flood light)
         # that the Lite lacks. Both default to 0 (off) — passive stereo only —
         # so behavior matches the Lite unless explicitly enabled for low-light
         # or low-texture scenes.
-        self.declare_parameter('ir_dot_projector_ma', 0.0)
-        self.declare_parameter('ir_flood_light_ma', 0.0)
+        self.declare_parameter('ir_dot_projector_ma', 0.0, _NUMERIC)
+        self.declare_parameter('ir_flood_light_ma', 0.0, _NUMERIC)
 
         self.declare_parameter('enable_imu', True)
         self.declare_parameter('imu_frame', 'oakd_imu_frame')
@@ -96,14 +113,14 @@ class OakdPublisherNode(Node):
         self.declare_parameter('imu_rpy', [0.0, 0.0, 0.0])
         # Rover must be stationary for this long after startup. /oakd/imu is not
         # published until the gyro bias estimate is done.
-        self.declare_parameter('gyro_bias_calibration_s', 5.0)
+        self.declare_parameter('gyro_bias_calibration_s', 5.0, _NUMERIC)
 
         self.camera_frame = self.get_parameter('camera_frame').value
         rgb_width = self.get_parameter('rgb_width').value
         rgb_height = self.get_parameter('rgb_height').value
-        fps = self.get_parameter('fps').value
-        ir_dot_projector_ma = self.get_parameter('ir_dot_projector_ma').value
-        ir_flood_light_ma = self.get_parameter('ir_flood_light_ma').value
+        fps = float(self.get_parameter('fps').value)
+        ir_dot_projector_ma = float(self.get_parameter('ir_dot_projector_ma').value)
+        ir_flood_light_ma = float(self.get_parameter('ir_flood_light_ma').value)
         self.enable_imu = bool(self.get_parameter('enable_imu').value)
         self.imu_frame = self.get_parameter('imu_frame').value
         imu_rate_hz = int(self.get_parameter('imu_rate_hz').value)
@@ -124,11 +141,18 @@ class OakdPublisherNode(Node):
         self._color_info = None
         self._depth_info = None
 
+        log_period = float(self.get_parameter('exposure_log_period_s').value)
+        self._auto_color = rgb_exposure_us <= 0 or rgb_white_balance_k <= 0
+        self._exposure_log_period_ns = int(log_period * 1e9) if log_period > 0 else 0
+        self._last_exposure_log_ns = 0
+        self._last_exposure = None
+        self._exposure_stable_count = 0
+
         self.device = dai.Device()
-        if ir_dot_projector_ma > 0.0:
-            self.device.setIrLaserDotProjectorBrightness(ir_dot_projector_ma)
-        if ir_flood_light_ma > 0.0:
-            self.device.setIrFloodLightBrightness(ir_flood_light_ma)
+        self._set_ir('dot projector', self.device.setIrLaserDotProjectorIntensity,
+                     ir_dot_projector_ma, _IR_DOT_MAX_MA)
+        self._set_ir('flood light', self.device.setIrFloodLightIntensity,
+                     ir_flood_light_ma, _IR_FLOOD_MAX_MA)
 
         self.pipeline = dai.Pipeline(self.device)
 
@@ -175,6 +199,20 @@ class OakdPublisherNode(Node):
         if self.imu_queue is not None:
             # Each tick drains every queued packet, so one tick per sample period suffices.
             self.imu_timer = self.create_timer(1.0 / imu_rate_hz, self._publish_imu)
+
+    def _set_ir(self, name, setter, current_ma, max_ma):
+        # depthai v3 takes a 0-1 intensity normalized to the driver's max
+        # current; the parameters stay in mA so launch files read physically.
+        if current_ma <= 0.0:
+            return
+        intensity = min(current_ma / max_ma, 1.0)
+        if current_ma > max_ma:
+            self.get_logger().warning(f'IR {name}: {current_ma:.0f} mA clamped to {max_ma:.0f} mA')
+        if setter(intensity):
+            self.get_logger().info(
+                f'IR {name} on: {intensity * max_ma:.0f} mA (intensity {intensity:.3f})')
+        else:
+            self.get_logger().warning(f'IR {name}: device rejected the setting (no IR driver?)')
 
     def _setup_imu(self, imu_rate_hz):
         # RAW reports are the common subset of the BMI270 (current OAK-D Pro)
@@ -295,6 +333,33 @@ class OakdPublisherNode(Node):
         )
         return info
 
+    def _log_exposure(self, rgb_frame):
+        """Log the auto-exposure / auto-white-balance state about once per period."""
+        if not (self._auto_color and self._exposure_log_period_ns):
+            return
+        now_ns = self.get_clock().now().nanoseconds
+        if now_ns - self._last_exposure_log_ns < self._exposure_log_period_ns:
+            return
+        self._last_exposure_log_ns = now_ns
+        exposure_us = int(round(rgb_frame.getExposureTime().total_seconds() * 1e6))
+        iso = int(rgb_frame.getSensitivity())
+        wb_k = int(rgb_frame.getColorTemperature())
+        prev = self._last_exposure
+        # "Stable" = within 2% exposure, 5% ISO and 100 K of the previous log.
+        if prev is not None and (
+                abs(exposure_us - prev[0]) <= 0.02 * max(prev[0], 1)
+                and abs(iso - prev[1]) <= 0.05 * max(prev[1], 1)
+                and abs(wb_k - prev[2]) <= 100):
+            self._exposure_stable_count += 1
+        else:
+            self._exposure_stable_count = 0
+        self._last_exposure = (exposure_us, iso, wb_k)
+        self.get_logger().info(
+            f'auto color: exposure {exposure_us} us, ISO {iso}, {wb_k} K '
+            f'(stable for {self._exposure_stable_count} logs) -> '
+            f'rgb_exposure_us:={exposure_us} rgb_iso:={iso} rgb_white_balance_k:={wb_k}'
+        )
+
     def _publish_frames(self):
         for group in self.rgbd_queue.tryGetAll():
             rgb_frame = group['rgb']
@@ -311,6 +376,7 @@ class OakdPublisherNode(Node):
 
             # One capture time for the pair: the color exposure timestamp.
             stamp = self._device_to_ros_stamp(rgb_frame.getTimestamp())
+            self._log_exposure(rgb_frame)
 
             color_msg = self.bridge.cv2_to_imgmsg(rgb_frame.getCvFrame(), encoding='bgr8')
             # REP 118: uint16 depth in millimeters is 16UC1.

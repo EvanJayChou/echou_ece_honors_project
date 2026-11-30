@@ -77,6 +77,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ros-${ROS_DISTRO}-ackermann-msgs \
         ros-${ROS_DISTRO}-joy \
         ros-${ROS_DISTRO}-cv-bridge \
+        ros-${ROS_DISTRO}-depth-image-proc \
         ros-${ROS_DISTRO}-tf2-ros \
         ros-${ROS_DISTRO}-tf2-tools \
         ros-${ROS_DISTRO}-navigation2 \

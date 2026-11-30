@@ -102,7 +102,10 @@ trap cleanup EXIT INT TERM
 # ── Checks ────────────────────────────────────────────────────────────────────
 # check_topic <topic> <timeout_s> <ok message> <warn message>
 check_topic() {
-    if timeout "$2" ros2 topic hz "$1" 2>&1 | grep -q "average rate"; then
+    # --foreground: signal only ros2 at the deadline (not the whole process
+    # group, which also killed grep), so ros2 flushes its last report and grep
+    # still sees it. Without it, low-rate topics (OAK-D at 5 fps) read as missing.
+    if timeout --foreground "$2" ros2 topic hz "$1" 2>&1 | grep -q "average rate"; then
         ok "$3"
     else
         warn "$4"
@@ -193,14 +196,29 @@ start_lidar() {
     start_bg lidar ros2 launch livox_bringup livox_mid360.launch.py
 }
 
+# OAKD_ARGS: extra oakd_publisher launch arguments, e.g. for benchmark sessions
+#   OAKD_ARGS="fps:=5 rgb_exposure_us:=9992 rgb_iso:=154 rgb_white_balance_k:=2634" scripts/explore.sh
 start_oakd() {
-    start_bg oakd ros2 launch oakd_publisher oakd_publisher.launch.py
+    local -a oakd_args=()
+    read -r -a oakd_args <<< "${OAKD_ARGS:-}"
+    [ "${#oakd_args[@]}" -gt 0 ] && log "OAK-D launch args: ${oakd_args[*]}"
+    start_bg oakd ros2 launch oakd_publisher oakd_publisher.launch.py "${oakd_args[@]}"
     warn "Keep the rover STILL for ~8 s — OAK-D boot + 5 s gyro bias calibration"
 }
 
 start_vesc() {
     start_bg vesc ros2 launch ucsd_robocar_control2_pkg keyboard_teleop.launch.py \
         vesc_port:="$VESC_PORT"
+}
+
+# KEYFRAME_POSE_SOURCE: glim (default; needs GLIM running, e.g. ros2 launch robot_slam glim.launch.py) or map
+start_keyframes() {
+    local src="${KEYFRAME_POSE_SOURCE:-glim}"
+    start_bg keyframes ros2 launch keyframe_bridge keyframe_bridge.launch.py pose_source:="$src"
+    log "keyframe_bridge started (pose_source=$src) -> /keyframe/{color,depth,camera_info,pose}"
+    if [ "$src" = glim ] && ! timeout --foreground 3 ros2 topic hz /glim_ros/odom 2>&1 | grep -q "average rate"; then
+        warn "GLIM isn't running yet: keyframes wait for glim_map poses. Start it with: ros2 launch robot_slam glim.launch.py"
+    fi
 }
 
 # start_onboard <extra launch args...> — scan relay + EKF + robot_state_publisher (+ options)

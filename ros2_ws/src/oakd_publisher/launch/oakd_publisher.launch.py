@@ -28,7 +28,7 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             name='fps',
-            default_value='15.0',
+            default_value='10.0',
             description='Color/depth frame rate',
         ),
         DeclareLaunchArgument(
@@ -55,6 +55,11 @@ def generate_launch_description():
             name='rgb_white_balance_k',
             default_value='0',
             description='Manual color white balance in kelvin (0 = auto). Lock for benchmark runs',
+        ),
+        DeclareLaunchArgument(
+            name='exposure_log_period_s',
+            default_value='1.0',
+            description='While exposure or white balance is auto, log exposure/ISO/color temperature this often (s, 0 = off)',
         ),
         DeclareLaunchArgument(
             name='enable_imu',
@@ -92,6 +97,7 @@ def generate_launch_description():
                 'rgb_exposure_us': LaunchConfiguration('rgb_exposure_us'),
                 'rgb_iso': LaunchConfiguration('rgb_iso'),
                 'rgb_white_balance_k': LaunchConfiguration('rgb_white_balance_k'),
+                'exposure_log_period_s': LaunchConfiguration('exposure_log_period_s'),
                 'enable_imu': LaunchConfiguration('enable_imu'),
                 'imu_rate_hz': LaunchConfiguration('imu_rate_hz'),
                 'imu_rotation_source': LaunchConfiguration('imu_rotation_source'),

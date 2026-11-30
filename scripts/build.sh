@@ -38,6 +38,7 @@ ONBOARD_PACKAGES=(
     oakd_publisher
     keyframe_bridge
     frontier_explorer
+    exploration_msgs
     ucsd_robocar_control2_pkg
     vesc_driver
     vesc_ackermann

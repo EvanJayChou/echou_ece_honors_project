@@ -34,6 +34,8 @@
   <!-- GLIM comes from the koide3 PPA (ros-jazzy-glim-ros-cuda13.1), not rosdep; see docs/glim.md. -->
   <exec_depend>glim_ros</exec_depend>
   <exec_depend>tf2_ros</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-yaml</exec_depend>
   <exec_depend>frontier_explorer</exec_depend>
 
   <test_depend>ament_copyright</test_depend>

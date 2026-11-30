@@ -51,7 +51,31 @@ def generate_launch_description():
                         '(robot_state_publisher) is running; it already publishes this from the URDF.',
         ),
 
+        DeclareLaunchArgument(
+            'use_tree_bridge',
+            default_value='true',
+            description='Run tree_bridge: publish map -> glim_map so GLIM output lines up with '
+                        "slam_toolbox's map (docs/3dgs_design.md §4.3). It idles until both trees exist.",
+        ),
+        DeclareLaunchArgument(
+            'tree_bridge_planar',
+            default_value='true',
+            description='tree_bridge estimates only x, y, z, yaw (true) or all 6 DoF (false)',
+        ),
+
         OpaqueFunction(function=_glim_node),
+
+        Node(
+            package='robot_slam',
+            executable='tree_bridge_node',
+            name='tree_bridge',
+            output='screen',
+            parameters=[{
+                'planar': LaunchConfiguration('tree_bridge_planar'),
+                'use_sim_time': LaunchConfiguration('use_sim_time'),
+            }],
+            condition=IfCondition(LaunchConfiguration('use_tree_bridge')),
+        ),
 
         # Same offset as lidar_joint in urdf/robot.urdf.xacro; keep the two in sync.
         Node(

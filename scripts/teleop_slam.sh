@@ -14,6 +14,8 @@
 #   scripts/teleop_slam.sh --joy             drive with the Logitech F710 gamepad instead of the keyboard
 #   scripts/teleop_slam.sh --headless        no teleop; drive from another terminal
 #   scripts/teleop_slam.sh --rviz            RViz on the Jetson display (CPU heavy)
+#   scripts/teleop_slam.sh --keyframes   also run keyframe_bridge (posed RGB-D keyframes for the 3DGS mapper; GLIM poses by default,
+#                                    so start GLIM too: ros2 launch robot_slam glim.launch.py; KEYFRAME_POSE_SOURCE=map for the robot tree)
 
 _TAG=teleop_slam
 source "$(dirname "$0")/common.sh"
@@ -21,14 +23,16 @@ source "$(dirname "$0")/common.sh"
 USE_SLAM=true
 HEADLESS=false
 USE_RVIZ=false
+USE_KEYFRAMES=false
 USE_JOY=false
 for arg in "$@"; do
     case "$arg" in
         --offboard-slam) USE_SLAM=false ;;
         --headless)      HEADLESS=true ;;
         --rviz)          USE_RVIZ=true ;;
+        --keyframes)     USE_KEYFRAMES=true ;;
         --joy)           USE_JOY=true ;;
-        *) err "Unknown flag: $arg  (valid: --offboard-slam, --headless, --rviz, --joy)"; exit 1 ;;
+        *) err "Unknown flag: $arg  (valid: --keyframes, --offboard-slam, --headless, --rviz, --joy)"; exit 1 ;;
     esac
 done
 
@@ -51,6 +55,7 @@ check_topic /scan_fixed 5 "/scan_fixed publishing" "/scan_fixed missing — see 
 check_topic /oakd/imu 5 "/oakd/imu publishing" "/oakd/imu missing — see $LOG_DIR/oakd.log"
 check_topic /vesc_odom 5 "/vesc_odom publishing" "/vesc_odom missing — see $LOG_DIR/vesc.log"
 check_topic /odometry/filtered 5 "EKF /odometry/filtered publishing" "EKF output missing — see $LOG_DIR/onboard.log"
+[ "$USE_KEYFRAMES" = true ] && start_keyframes
 
 echo ""
 if [ "$USE_SLAM" = true ]; then

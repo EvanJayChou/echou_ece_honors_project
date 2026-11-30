@@ -54,6 +54,7 @@ setup(
             'scan_relay_node = robot_slam.scan_relay_node:main',
             'cmd_vel_to_ackermann_node = robot_slam.cmd_vel_to_ackermann_node:main',
             'glim_config = robot_slam.glim_config:main',
+            'tree_bridge_node = robot_slam.tree_bridge_node:main',
         ],
     },
 )
