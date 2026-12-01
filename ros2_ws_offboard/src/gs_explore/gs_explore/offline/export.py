@@ -111,6 +111,7 @@ def export_run(cfg: Config, bag: Path, glim_dump: Path, runs_root: Path, run_id:
         tmp_traj = writer.tmp / 'trajectory.txt'
         write_tum(tmp_traj, tr_ns[sel], tr_t[sel], tr_q[sel])
         writer.write_points('map.ply', _lidar_map(reader, cfg, tr_ns, tr_t, tr_q, lo, hi))
+        n_decisions = _decisions(reader, e.decision_topic, writer.tmp / 'decisions.jsonl')
 
         manifest = {
             'arm': arm,
@@ -130,6 +131,7 @@ def export_run(cfg: Config, bag: Path, glim_dump: Path, runs_root: Path, run_id:
             'export_config_sha256': cfg.sha256,
             'frames_paired': n_seen,
             'frames_without_pose': n_no_pose,
+            'decisions': n_decisions,
         }
         return writer.finalize(manifest, intr, T_base_cam, T_lidar_cam)
     except BaseException:
@@ -138,6 +140,19 @@ def export_run(cfg: Config, bag: Path, glim_dump: Path, runs_root: Path, run_id:
         raise
     finally:
         reader.close()
+
+
+def _decisions(reader, topic: str, path: Path) -> int:
+    """Copy the onboard planner's per-cycle Decisions (JSON strings) out of the bag.
+    Their poses are in the live GLIM frame, which starts where the offline re-run does."""
+    if not bagio.has_topic(reader, topic):
+        return 0
+    n = 0
+    with open(path, 'w') as fh:
+        for _, msg in bagio.iter_messages(reader, topic):
+            fh.write(str(msg.data).strip() + '\n')
+            n += 1
+    return n
 
 
 def _lidar_map(reader, cfg: Config, tr_ns, tr_t, tr_q, lo: int, hi: int) -> np.ndarray:

@@ -45,7 +45,8 @@ def write_glim_dump(dump: Path, hz: float = 10.0) -> None:
 
 
 def write_bag(path: Path, intr, distortion: bool = False, mission=(0.5, 3.5),
-              image_hz: float = 5.0) -> dict:
+              image_hz: float = 5.0, decisions=()) -> dict:
+    """decisions: [(t_s, json_text)] published on /gs_explore/cycle."""
     from rosbags.rosbag2 import StoragePlugin, Writer
     from rosbags.typesys import Stores, get_typestore
 
@@ -102,7 +103,8 @@ def write_bag(path: Path, intr, distortion: bool = False, mission=(0.5, 3.5),
         events.append((t, 'image', None))
     if mission:
         events += [(mission[0], 'start', None), (mission[1], 'end', None)]
-    for t, kind, _ in sorted(events, key=lambda e: e[0]):
+    events += [(t, 'decision', text) for t, text in decisions]
+    for t, kind, payload in sorted(events, key=lambda e: e[0]):
         ns = T0_NS + int(round(t * 1e9))
         if kind == 'lidar':
             pts = (walls - lidar_pose(t)[:3, 3]) @ lidar_pose(t)[:3, :3]   # world -> lidar
@@ -126,6 +128,8 @@ def write_bag(path: Path, intr, distortion: bool = False, mission=(0.5, 3.5),
             info.header = hdr(ns, CAM_FRAME)
             put('/oakd/color/camera_info', info, ns)
             image_stamps.append(ns)
+        elif kind == 'decision':
+            put('/gs_explore/cycle', T['std_msgs/msg/String'](data=payload), ns)
         else:
             put('/mission/control', T['std_msgs/msg/String'](data=kind), ns)
     w.close()

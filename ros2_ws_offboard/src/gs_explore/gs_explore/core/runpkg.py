@@ -18,6 +18,7 @@ so a crashed export never leaves a package that looks complete.
 from __future__ import annotations
 
 import csv
+import json
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,7 +30,7 @@ import yaml
 from gs_explore.core.geometry import make_pose, rotmat_to_quat
 
 RUN_SCHEMA_VERSION = 1
-ARMS = ('frontier', 'nbv', 'frontier3d', 'heldout', 'teleop')
+ARMS = ('frontier', 'nbv', 'nbv_proxy', 'frontier3d', 'heldout', 'teleop')
 _CSV_FIELDS = ['idx', 'stamp_ns', 'rgb', 'depth', 'tx', 'ty', 'tz', 'qx', 'qy', 'qz', 'qw']
 
 
@@ -156,6 +157,13 @@ class RunPackage:
 
     def map_points(self) -> np.ndarray:
         return read_points_ply(self.root / 'map.ply')
+
+    def decisions(self) -> List[dict]:
+        """The onboard planner's Decisions recorded in the bag (decisions.jsonl), if any."""
+        path = self.root / 'decisions.jsonl'
+        if not path.is_file():
+            return []
+        return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
 class RunPackageWriter:

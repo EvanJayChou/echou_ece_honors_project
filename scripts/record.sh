@@ -14,9 +14,10 @@
 #   scripts/record.sh                 MCAP with zstd_fast chunk compression
 #   scripts/record.sh --no-compress   plain MCAP (if the compressor can't keep up — see docs/glim.md)
 #   scripts/record.sh --no-images     LiDAR/IMU/TF only (small; enough for GLIM)
-#   scripts/record.sh --benchmark --arm <frontier|nbv|heldout>
+#   scripts/record.sh --benchmark --arm <frontier|nbv|nbv_proxy|heldout>
 #                                     benchmark sensor bag (docs/3dgs_design.md §5.1): the
-#                                     topics above plus /mission/*, /exploration/* and the
+#                                     topics above plus /mission/*, /exploration/*, the
+#                                     planner's decision log /gs_explore/cycle and the
 #                                     Nav2 navigate_to_pose action status. Named
 #                                     <date>_<arm>_<nn> (nn counts up per day and arm), with
 #                                     run_id and arm stored in the bag metadata.
@@ -57,19 +58,19 @@ EXTRA=()
 
 if [ "$BENCHMARK" = true ]; then
     case "$ARM" in
-        frontier|nbv|heldout) ;;
-        *) err "--benchmark needs --arm frontier|nbv|heldout (got '${ARM}')"; exit 1 ;;
+        frontier|nbv|nbv_proxy|heldout) ;;
+        *) err "--benchmark needs --arm frontier|nbv|nbv_proxy|heldout (got '${ARM}')"; exit 1 ;;
     esac
     if [ "$USE_IMAGES" = false ]; then
         err "--benchmark records the RGB-D training frames; don't combine it with --no-images"
         exit 1
     fi
     # Mission timing and goal outcomes. These topics may not exist yet when the
-    # recorder starts (goal_relay, mapper); rosbag2 subscribes once they appear.
+    # recorder starts (explorer_node); rosbag2 subscribes once they appear.
     # The action status topic is "hidden" (_action), so it needs --include-hidden-topics;
     # the regex keeps every other hidden topic out.
     TOPICS+=(/mission/control /mission/state
-             /exploration/status /exploration/viewpoint_goal
+             /exploration/status /exploration/viewpoint_goal /gs_explore/cycle
              /navigate_to_pose/_action/status)
     EXTRA+=(--regex '^/exploration/' --include-hidden-topics)
 fi

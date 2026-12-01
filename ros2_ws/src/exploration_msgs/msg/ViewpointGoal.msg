@@ -1,6 +1,7 @@
-# Next-best-view goal from the off-board planner (gs_explore mapper_node) to the
-# onboard goal_relay, which sends it to Nav2 as a NavigateToPose goal.
-# docs/3dgs_design.md §4.2.
+# Next-best-view goal, designed for an off-board planner -> onboard goal_relay -> Nav2.
+# NOT USED since 2026-11-30: the planner (gs_explore explorer_node) runs onboard, sends
+# NavigateToPose itself and logs decisions as JSON on /gs_explore/cycle
+# (docs/3dgs_design.md §4.2). Kept for a possible later split.
 
 std_msgs/Header header            # stamp = publish time; frame_id = "map" (slam_toolbox frame Nav2 uses)
 uint32 goal_id                    # increments per goal

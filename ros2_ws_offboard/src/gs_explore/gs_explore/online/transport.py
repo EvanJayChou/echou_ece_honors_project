@@ -2,7 +2,8 @@
 
 A cycle is: the transport blocks until the robot is ready for a new goal (stop-and-go),
 hands over every keyframe since the last cycle plus the robot pose, and receives the
-Decision. Implementations: ReplayTransport here; the live rover<->NRP bridge later.
+Decision. Implementations: ReplayTransport here (recorded runs), RosTransport in
+gs_explore/ros/explorer_node.py (live, on the Jetson).
 """
 
 from __future__ import annotations
@@ -42,17 +43,19 @@ class Decision:
     stamp_ns: int
     goal: Optional[Tuple[float, float, float]]   # (x, y, yaw) of the base; None = no goal
     reason: str                                  # 'goal' | 'done' | 'no_candidates' | 'budget'
+    method: str = 'gaussmi'                      # uncertainty backend: gaussmi | proxy
     score: float = float('nan')
     runner_up_score: float = float('nan')
     num_candidates: int = 0
     done_fraction: float = 0.0
     done_fraction_smoothed: float = 0.0
-    num_gaussians: int = 0
+    num_gaussians: int = 0                       # Gaussians (gaussmi) or voxels (proxy)
     num_keyframes: int = 0
     newest_keyframe_stamp_ns: int = 0
     timings_s: dict = field(default_factory=dict)
     train: dict = field(default_factory=dict)
-    candidates: list = field(default_factory=list)   # [x, y, yaw, path_m, info, score]
+    # [x, y, yaw, path_m, info, score, proxy_info]; world frame; proxy_info NaN if not logged
+    candidates: list = field(default_factory=list)
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), allow_nan=True)

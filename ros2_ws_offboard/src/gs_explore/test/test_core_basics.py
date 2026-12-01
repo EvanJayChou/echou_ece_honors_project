@@ -57,7 +57,7 @@ def test_tum_roundtrip_keeps_nanoseconds(tmp_path):
 
 # ── config ──
 def test_shipped_configs_load():
-    on = load_config(CONFIG_DIR / 'online.yaml', expect_mode='online')
+    on = load_config(CONFIG_DIR / 'onboard.yaml', expect_mode='online')
     off = load_config(CONFIG_DIR / 'offline.yaml', expect_mode='offline')
     assert on.train.iters_per_cycle > 0 and off.train.iters > 0
     # the keyframe rule is shared by both modes
@@ -103,7 +103,7 @@ def test_config_env_expansion(tmp_path, monkeypatch):
 
 def test_config_mode_check(tmp_path):
     with pytest.raises(ConfigError, match='expected mode'):
-        load_config(CONFIG_DIR / 'online.yaml', expect_mode='offline')
+        load_config(CONFIG_DIR / 'onboard.yaml', expect_mode='offline')
 
 
 # ── keyframes ──

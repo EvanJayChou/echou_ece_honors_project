@@ -1,51 +1,67 @@
 # gs_explore
 
-The off-board 3D Gaussian Splatting package: a gsplat-based mapper, GauSS-MI-style per-Gaussian reliability and next-best-view scoring, and the offline pipeline that produces every benchmark metric. Design: [docs/3dgs_design.md](../../../docs/3dgs_design.md).
+Uncertainty-guided exploration with 3D Gaussian Splatting. Two halves, one codebase:
+
+- **Onboard (Jetson):** `explorer_node` picks next-best-view goals for Nav2. Its uncertainty comes from a small, incremental gsplat splat with GauSS-MI-style reliability (`config/onboard.yaml`), or, as the no-GPU fallback, from per-voxel directional view counts (`config/onboard_proxy.yaml`).
+- **Off-board (NRP), batch only:** after each run, Jobs turn the bag into a run package, train the high-quality splat, compute every reported metric, and measure how well the proxy matched GauSS-MI on that splat.
+
+Design: [docs/3dgs_design.md](../../../docs/3dgs_design.md).
 
 ## What's in it
 
 | Path | What | Needs |
 |---|---|---|
-| `gs_explore/core/` | Config schema, geometry, the shared keyframe rule, run-package format, occupancy grid, Gaussian model, training loop, GauSS-MI reliability, candidate viewpoints, metrics | NumPy; PyTorch + gsplat for anything that renders |
-| `gs_explore/offline/` | `export` (bag + GLIM dump → run package), `align` (ICP to the held-out session), `retrain` (fixed budget + evaluation; the NRP Job) | `export`/`align`: no PyTorch, no GPU |
-| `gs_explore/online/` | The planning session (one stop-and-go cycle per call) and the transport interface. `ReplayTransport` replays a recorded run; the rover↔NRP bridge is not built yet | GPU |
-| `config/` | `online.yaml`, `offline.yaml` (the benchmark), `jetson.yaml` (splats on the Jetson); loading is strict (unknown keys are errors) | |
-| `test/` | 42 tests on a synthetic room and synthetic rover bag | CPU only |
+| `gs_explore/core/` | Config schema, geometry, the shared keyframe rule, run-package format, occupancy grid, Gaussian model, training loop, GauSS-MI reliability, the view-count proxy, candidate viewpoints, metrics | NumPy (+ SciPy); PyTorch + gsplat for anything that renders |
+| `gs_explore/online/` | The planning session (one stop-and-go cycle per call) with its two backends, and the transport interface (`ReplayTransport` for recorded runs) | `proxy`: NumPy only. `gaussmi`: GPU |
+| `gs_explore/ros/` | `explorer_node` (the onboard ROS 2 node) and its ROS-free helpers | rclpy, tf2_ros, nav2_msgs |
+| `gs_explore/offline/` | `export`, `align`, `retrain`, `proxy_eval`, the S3/directory store and the three NRP stages, `train_splat` | export/align/prep: no PyTorch, no GPU |
+| `config/` | `onboard.yaml`, `onboard_proxy.yaml`, `offline.yaml` (the benchmark), `jetson.yaml` (a splat on the Jetson); loading is strict (unknown keys are errors) | |
+| `test/` | 63 tests on a synthetic room and a synthetic rover bag | CPU only |
 
 Commands (`gs-explore` after `pip install`, or `python -m gs_explore` anywhere):
 
 ```
-export   sensor bag + GLIM dump -> run package            (any machine; no ROS needed)
-align    ICP a run's map to the held-out session's map    (any machine)
-retrain  fixed-budget training + evaluation of one run    (GPU; the NRP Job command)
-train    build a splat from one run, resumable           (GPU; e.g. on the Jetson)
-selftest synthetic scene through gsplat + the trainer     (GPU; "does this device work?")
-replay   run the online planner open-loop over a run       (GPU)
+export      sensor bag + GLIM dump -> run package          (any machine; no ROS needed)
+align       ICP a run's map to the held-out session's map  (any machine)
+prep        NRP stage 1: export + align from the store      (CPU Job)
+retrain     NRP stage 2: fixed-budget retrain + evaluation  (GPU Job, one pod per seed)
+proxy-eval  NRP stage 3: view-count proxy vs GauSS-MI      (GPU Job)
+push        upload a bag / GLIM dump / run package to the store (S3)
+train       build a splat from one run, resumable          (GPU; e.g. on the Jetson)
+selftest    synthetic scene through gsplat + the trainer    (GPU; "does this device work?")
+replay      run the onboard planner open-loop over a run    (GPU for gaussmi; CPU for proxy)
 ```
 
-Exit codes: 0 success (or already done), 1 error, 2 invalid config or arguments, 3 training wall-clock limit hit.
+The onboard node: `python -m gs_explore.ros.explorer_node --config <onboard*.yaml> [--out DIR] [--auto-start] [--shadow]` (or `ros2 run gs_explore explorer_node ...` after `scripts/build.sh offboard`).
 
-## Step 2: record, then export
+Exit codes: 0 success (or already done), 1 error, 2 invalid config or arguments, 3 wall-clock limit hit.
 
-**1. Record on the rover.** Bring the stack up with the OAK-D at 5 Hz and its color undistortion on (the default), then `scripts/record.sh`. Start everything before recording so `/tf_static` is captured. Record one held-out pass of the same room as well (design §7.1).
+## Exploring with it (on the rover)
 
-**2. Run GLIM offline on the bag.** Do this in the Jetson's dev container, where GLIM is installed ([docs/glim.md](../../../docs/glim.md) §4):
+In the dev container:
 
 ```bash
-ros2 run robot_slam glim_config --mode gpu --out ~/glim_cfg
-ros2 run glim_ros glim_rosbag bags/<bag> --ros-args \
-    -p config_path:=$HOME/glim_cfg -p dump_path:=$PWD/bags/<bag>_glim -p auto_quit:=true
+scripts/nbv_explore.sh --proxy        # view-count planner, runs right there (no GPU)
+scripts/nbv_explore.sh                # everything except the GauSS-MI planner, then on the HOST:
+scripts/gs_mapper.sh                  #   the GauSS-MI planner in the rover-splat image
+scripts/nbv_explore.sh --shadow [--proxy]   # frontier arm: frontier_explorer drives, planner only logs
+ros2 topic pub --once /mission/control std_msgs/msg/String "data: start"
+scripts/record.sh --benchmark --arm nbv     # in another shell (nbv_proxy / frontier / heldout)
 ```
 
-**3. Export (laptop or Jetson; no GPU, no PyTorch).** Copy the bag and the GLIM dump over, then:
+The rover-splat image (`docker/Dockerfile.splat`) is NGC PyTorch + gsplat compiled for the Orin + a minimal ROS 2 Jazzy; build it once on the Jetson. The proxy planner needs the rover image rebuilt once for SciPy (`docker compose -f docker/compose.yaml build`).
+
+**Which planner?** Try GauSS-MI first. Fall back to `--proxy` if, with the full stack running, it runs out of memory, cycles routinely take over ~30 s, or GLIM or Nav2 start missing their rates (design §4.5). Either way every decision, with every candidate's score (and the proxy's score, when GauSS-MI drives), goes into the bag on `/gs_explore/cycle`.
+
+## After a run: the batch reconstruction on NRP
 
 ```bash
-python3 -m venv ~/gsx && source ~/gsx/bin/activate
-pip install -e "ros2_ws_offboard/src/gs_explore[export]"
-python -m gs_explore export --config ros2_ws_offboard/src/gs_explore/config/offline.yaml \
-    --bag bags/<bag> --glim-dump bags/<bag>_glim --runs-root runs \
-    --run-id <date>_<arm>_<nn> --arm teleop --session <date>
+scripts/splat_from_bag.sh --glim-only bags/<bag>        # Jetson host: offline GLIM -> bags/<bag>_glim
+scripts/nrp_batch.sh bags/<bag> --arm nbv --session <id> --heldout <heldout_run> --dry-run
+scripts/nrp_batch.sh bags/<bag> --arm nbv --session <id> --heldout <heldout_run>
 ```
+
+`nrp_batch.sh` uploads the bag and GLIM trajectory to S3, then runs the three stages as Jobs, waiting for each: **prep** (CPU: export + ICP alignment), **retrain** (GPU, one pod per seed), **proxy-eval** (GPU). Each pod pulls its inputs, works, pushes results and exits; no pod waits or sleeps, and each is capped at 1 h. Re-running after a failure redoes only what's missing. Results: `<store>/results/<run_id>/seed_<s>/metrics.json` and `.../proxy_eval/summary.json`. The held-out pass of a session only needs `--arm heldout` (prep only). Settings: `ros2_ws_offboard/deploy/nrp/nrp.env` (copy `nrp.env.example`).
 
 Export refuses bags it can't use correctly, with a message saying why:
 - **No camera_info / non-zero distortion:** the bag predates the OAK-D fix, or `rgb_undistort` was off.
@@ -54,32 +70,28 @@ Export refuses bags it can't use correctly, with a message saying why:
 
 Without `start`/`end` on `/mission/control` (a teleop bag), the whole bag is the exploration window. Frames more than 0.15 s from a GLIM pose are dropped and counted in `manifest.yaml`.
 
-**4. Check the package.** `manifest.yaml` lists frames paired versus exported. `map.ply` (GLIM-posed LiDAR) and the frames can be opened in any point-cloud viewer.
-
-**5. Align and retrain (later).**
+The same steps run by hand on any machine, with paths instead of a store:
 
 ```bash
-python -m gs_explore align --config .../offline.yaml --run runs/<run> --reference runs/<heldout>
-scripts/nrp_retrain.sh <run> --heldout <heldout> --dry-run      # then without --dry-run
+python -m gs_explore export --config config/offline.yaml --bag bags/<bag> --glim-dump bags/<bag>_glim \
+    --runs-root runs --run-id <run> --arm teleop --session <date>
+python -m gs_explore align --config config/offline.yaml --run runs/<run> --reference runs/<heldout>
+python -m gs_explore retrain --config config/offline.yaml --run runs/<run> --heldout runs/<heldout> --out results/<run> --seed 0
+python -m gs_explore proxy-eval --config config/onboard.yaml --run runs/<run> \
+    --splat results/<run>/seed_0/point_cloud.ply --out results/<run>/proxy_eval
 ```
 
 ## Building a splat on the Jetson (offline)
 
-The Orin Nano's GPU can train a splat from a recorded bag. It's slow and not real time, but needs no network or NRP. One command, run on the Jetson **host** with the robot stack stopped:
+The Orin Nano's GPU can also train a splat from a recorded bag, with the robot stack stopped. It's slow and not a benchmark, but needs no network:
 
 ```bash
 docker build -f docker/Dockerfile.splat -t rover-splat:latest docker/   # once; long compile
-scripts/splat_from_bag.sh --selftest                                    # does gsplat work here? how fast?
+scripts/splat_from_bag.sh --selftest [--config .../onboard.yaml]       # does gsplat work here? how fast?
 scripts/splat_from_bag.sh bags/<bag>                                    # GLIM -> export -> train
 ```
 
-Outputs: `bags/<bag>_glim/` (GLIM poses), `runs/<bag>/` (run package) and `splats/<bag>/`. The last holds `point_cloud.ply` (standard 3DGS PLY, viewable in common splat viewers), `renders/` (ground truth | render for held-back frames) and `metrics.json`. Steps that already finished are skipped on a re-run, and training resumes from its checkpoint, so an interrupted run (or exit code 3, the time limit) just needs the same command again.
-
-- **Config:** `config/jetson.yaml`: 640×360 training images, SH degree 1, at most 400k Gaussians, 10k iterations. These are first guesses for 8 GB of shared memory. Run `--selftest` first and scale `train.iters` (or `--iters`) to the iterations per second it reports.
-- **Image:** `docker/Dockerfile.splat` is NGC PyTorch 26.05 (CUDA 13.2.1, not above the host's 13.2.2) plus gsplat compiled for the Orin's sm_87. Only dependencies are in it; the code is mounted from this checkout, so edits need no rebuild.
-- **Not a benchmark.** The PSNR in `metrics.json` comes from frames of the same run at their GLIM poses: a sanity check. Benchmark numbers come only from `retrain` with `offline.yaml` on NRP.
-
-Not yet run on the Jetson: the image build (gsplat 1.5.3 against CUDA 13.2 is untested), the self-test, and real training speed.
+Outputs: `bags/<bag>_glim/`, `runs/<bag>/` and `splats/<bag>/` (`point_cloud.ply`, `renders/` with ground truth | render for held-back frames, `metrics.json`). Re-running skips finished steps and resumes training from its checkpoint. Config: `config/jetson.yaml` (640×360, SH degree 1, ≤ 400k Gaussians, 10k iterations; first guesses).
 
 ## Tests
 
@@ -88,16 +100,21 @@ pip install -e ".[export,test]" torch --index-url https://download.pytorch.org/w
 python -m pytest test/
 ```
 
-The tests never call gsplat: it needs CUDA, even on its PyTorch reference path. `test/conftest.py` provides a CPU stand-in renderer. Like gsplat's, its output is linear in per-Gaussian colors and differentiable, which is all the trainer, pose refinement and GauSS-MI math depend on.
+The tests never call gsplat: it needs CUDA, even on its PyTorch reference path. `test/conftest.py` provides a CPU stand-in renderer whose output, like gsplat's, is linear in per-Gaussian colors and differentiable, which is all the trainer, pose refinement and GauSS-MI math depend on. ROS isn't needed either: the node's logic that can be separated from rclpy lives in `ros/bridge.py` and is tested.
 
 ## Verified vs not yet
 
 | | Status |
 |---|---|
-| Config, geometry, keyframe rule, run package, occupancy/path distances, export (synthetic rover bag), ICP | Tested here (CPU) |
-| Trainer loop, appending Gaussians, checkpoint resume, determinism, retrain outputs/idempotency/timeout, replay session | Tested here with the stand-in renderer |
+| Config, geometry, keyframe rule, run package, occupancy/path distances, export (synthetic rover bag, incl. decision log), ICP | Tested here (CPU) |
+| View-count proxy: counting, direction channels, occlusion, scoring, done rule; proxy session needs no PyTorch | Tested here (CPU) |
+| Trainer loop, appending Gaussians, checkpoint resume, determinism, retrain outputs/idempotency/timeout, replay with both backends | Tested here with the stand-in renderer |
 | GauSS-MI update and information | Tested against a brute-force computation of the same formulas |
-| **Real gsplat rendering, MCMC/default densification, LPIPS, image quality, speed** | **Not run yet: needs a CUDA GPU** (an NRP test Job, or a smoke test on the Jetson) |
-| `Dockerfile.retrain` build | Not built yet |
+| NRP stages through a local store (prep, retrain, proxy-eval, idempotency); S3 store against a fake client | Tested here (CPU) |
+| Job manifests and rule checks (`nrp_batch.sh --dry-run`, rejected bad manifests) | Checked here |
+| `explorer_node` keyframe pairing, image decoding, stop-and-go gate | Tested here (ROS-free parts) |
+| **`explorer_node` under ROS 2 Jazzy, Nav2 goals, TF** | **Not run yet** (needs the rover) |
+| **Real gsplat rendering, densification, LPIPS, image quality, speed and memory on the Jetson** | **Not run yet: needs a CUDA GPU** |
+| `Dockerfile.splat` (gsplat 1.5.3 + CUDA 13.2 + ROS on NGC), `Dockerfile.retrain` builds; real S3 | Not built / not run yet |
 | Export on a real rover bag | **Step 2** |
-| GauSS-MI ranking vs the authors' reference code | Not done (design §9 step 4) |
+| GauSS-MI ranking vs the authors' reference code | Not done (design §9) |

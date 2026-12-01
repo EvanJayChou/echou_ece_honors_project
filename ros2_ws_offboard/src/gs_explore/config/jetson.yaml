@@ -19,7 +19,7 @@ camera:
   depth_max_m: 6.0
   image_downscale: 2       # 1280x720 -> 640x360: 4x fewer pixels per iteration
 
-keyframes:                 # SAME rule as online.yaml / offline.yaml
+keyframes:                 # SAME rule as onboard.yaml / offline.yaml
   min_translation_m: 0.15
   min_rotation_rad: 0.20
   min_laplacian_var: 100.0
@@ -69,6 +69,7 @@ export:
   camera_info_topic: /oakd/color/camera_info
   lidar_topic: /livox/lidar
   mission_topic: /mission/control
+  decision_topic: /gs_explore/cycle   # onboard planner decisions -> decisions.jsonl
   lidar_frame: livox_frame
   base_frame: base_link
   max_pose_gap_s: 0.15

@@ -1,5 +1,6 @@
-# Goal progress from the onboard goal_relay to the off-board planner,
-# published at 1 Hz and on every state change. docs/3dgs_design.md §4.2.
+# Goal progress, designed for a goal_relay between an off-board planner and Nav2.
+# NOT USED since 2026-11-30: the planner (gs_explore explorer_node) runs onboard and
+# calls Nav2 itself (docs/3dgs_design.md §4.2). Kept for a possible later split.
 
 uint8 IDLE=0
 uint8 NAVIGATING=1

@@ -1,6 +1,9 @@
-# Gaussian Splatting on the Jetson Orin Nano: PyTorch + gsplat + bag reader. No ROS.
-# Used by scripts/splat_from_bag.sh. The gs_explore code is NOT baked in: the script
-# mounts this checkout, so code changes need no rebuild.
+# Gaussian Splatting on the Jetson Orin Nano: PyTorch + gsplat + a minimal ROS 2 Jazzy.
+#   * the onboard GauSS-MI planner node (scripts/gs_mapper.sh; config onboard.yaml)
+#   * offline splats from a bag (scripts/splat_from_bag.sh; config jetson.yaml)
+#   * uploads to NRP's S3 (scripts/nrp_batch.sh falls back to this image for boto3)
+# The gs_explore code is NOT baked in: the scripts mount this checkout, so code changes
+# need no rebuild.
 #
 # Build ON THE JETSON (gsplat is compiled for its GPU), from the repo root:
 #   docker build -f docker/Dockerfile.splat -t rover-splat:latest docker/
@@ -13,13 +16,21 @@
 # sm_80/sm_86, which run on the Orin's sm_87. gsplat is compiled here for sm_87.
 # Before moving to a newer base, check its CUDA_VERSION against
 # /usr/local/cuda/version.json on the host.
+#
+# ROS: NGC 26.05 is Ubuntu 24.04 with the system Python 3.12, the same as ROS 2 Jazzy,
+# so Jazzy's apt packages import next to NGC's PyTorch. Only what explorer_node needs is
+# installed (rclpy, TF, Nav2's action messages); the robot stack stays in rover:jazzy.
 
 ARG BASE_IMAGE=nvcr.io/nvidia/pytorch:26.05-py3
 FROM ${BASE_IMAGE}
 
 ARG GSPLAT_VERSION=1.5.3
+ARG ROS_DISTRO=jazzy
+ARG ROS_APT_SOURCE_VERSION=1.3.0
 # MAX_JOBS keeps the CUDA compile within the Orin Nano's 8 GB.
-ENV TORCH_CUDA_ARCH_LIST="8.7" \
+ENV DEBIAN_FRONTEND=noninteractive \
+    ROS_DISTRO=${ROS_DISTRO} \
+    TORCH_CUDA_ARCH_LIST="8.7" \
     MAX_JOBS=2 \
     PIP_NO_CACHE_DIR=1 \
     PYTHONUNBUFFERED=1 \
@@ -29,10 +40,23 @@ RUN pip install ninja \
  && pip install --no-build-isolation \
       "git+https://github.com/nerfstudio-project/gsplat.git@v${GSPLAT_VERSION}"
 
-# Bag reading and image I/O. Keep the base image's numpy/scipy/OpenCV if present.
-RUN pip install "rosbags>=0.10" pyyaml \
+# Bag reading, image I/O, S3. Keep the base image's numpy/scipy/OpenCV if present.
+RUN pip install "rosbags>=0.10" pyyaml boto3 \
  && (python -c "import scipy" 2>/dev/null || pip install scipy) \
  && (python -c "import cv2" 2>/dev/null || pip install opencv-python-headless)
 
-LABEL rover.splat.versions="base=${BASE_IMAGE} gsplat=${GSPLAT_VERSION} arch=8.7"
+# Minimal ROS 2 Jazzy for explorer_node (same apt source as docker/Dockerfile).
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+ && curl -fsSL -o /tmp/ros2-apt-source.deb \
+      "https://github.com/ros-infrastructure/ros-apt-source/releases/download/${ROS_APT_SOURCE_VERSION}/ros2-apt-source_${ROS_APT_SOURCE_VERSION}.$(. /etc/os-release && echo "$VERSION_CODENAME")_all.deb" \
+ && dpkg -i /tmp/ros2-apt-source.deb && rm /tmp/ros2-apt-source.deb \
+ && apt-get update && apt-get install -y --no-install-recommends \
+      ros-${ROS_DISTRO}-ros-core \
+      ros-${ROS_DISTRO}-tf2-ros-py \
+      ros-${ROS_DISTRO}-nav2-msgs \
+      ros-${ROS_DISTRO}-rmw-fastrtps-cpp \
+ && rm -rf /var/lib/apt/lists/* \
+ && bash -c "source /opt/ros/${ROS_DISTRO}/setup.bash && python -c 'import rclpy, tf2_ros, nav2_msgs.action, torch'"
+
+LABEL rover.splat.versions="base=${BASE_IMAGE} gsplat=${GSPLAT_VERSION} arch=8.7 ros=${ROS_DISTRO}"
 WORKDIR /work

@@ -1,14 +1,19 @@
 """`gs-explore` / `python -m gs_explore` command line.
 
-  export   sensor bag + GLIM dump -> run package            (any machine; no ROS needed)
-  align    ICP a run's map to the held-out session's map    (any machine)
-  retrain  fixed-budget training + evaluation of one run    (GPU; the NRP Job command)
-  train    build a splat from one run, resumable           (GPU; e.g. on the Jetson)
-  selftest synthetic scene through gsplat + the trainer     (GPU; "does this device work?")
-  replay   run the online planner open-loop over a run       (GPU)
+  export      sensor bag + GLIM dump -> run package          (any machine; no ROS needed)
+  align       ICP a run's map to the held-out session's map  (any machine)
+  prep        NRP stage 1: export + align from the store      (CPU Job)
+  retrain     NRP stage 2: fixed-budget retrain + evaluation  (GPU Job, one pod per seed)
+  proxy-eval  NRP stage 3: view-count proxy vs GauSS-MI      (GPU Job)
+  push        upload a bag / GLIM dump / run package to the store (S3)
+  train       build a splat from one run, resumable          (GPU; e.g. on the Jetson)
+  selftest    synthetic scene through gsplat + the trainer    (GPU; "does this device work?")
+  replay      run the onboard planner open-loop over a run    (GPU for gaussmi; CPU for proxy)
+
+The live onboard planner is a ROS 2 node: python -m gs_explore.ros.explorer_node.
 
 Exit codes: 0 success (or already DONE), 1 error, 2 invalid config or arguments,
-3 training wall-clock limit hit (the run is invalid; never a silently shorter run).
+3 wall-clock limit hit (the run is invalid; never a silently shorter run).
 """
 
 from __future__ import annotations
@@ -57,15 +62,69 @@ def _seed(a) -> int:
 def _cmd_retrain(a) -> int:
     cfg = load_config(a.config, expect_mode='offline')   # validate before importing torch
     seed = _seed(a)
+    if a.store is None and a.out is None:
+        raise ConfigError('retrain: give --out (local paths) or --store (run ids)')
     from gs_explore.core.trainer import TrainingTimeout
-    from gs_explore.offline.retrain import retrain
 
     try:
-        out = retrain(cfg, Path(a.run), Path(a.heldout), Path(a.out), seed)
+        if a.store:
+            from gs_explore.offline.batch import retrain_stage
+            from gs_explore.offline.store import open_store
+            out = retrain_stage(cfg, open_store(a.store), a.run, a.heldout, seed, Path(a.scratch))
+        else:
+            from gs_explore.offline.retrain import retrain
+            out = retrain(cfg, Path(a.run), Path(a.heldout), Path(a.out), seed)
     except TrainingTimeout as exc:
         logging.error('%s', exc)
         return EXIT_TIMEOUT
     print(out)
+    return EXIT_OK
+
+
+def _cmd_prep(a) -> int:
+    cfg = load_config(a.config, expect_mode='offline')
+    from gs_explore.offline.batch import prep
+    from gs_explore.offline.store import open_store
+
+    print(prep(cfg, open_store(a.store), a.bag, a.run_id, a.arm, a.session, a.heldout,
+               Path(a.scratch)))
+    return EXIT_OK
+
+
+def _cmd_proxy_eval(a) -> int:
+    cfg = load_config(a.config, expect_mode='online')    # validate before importing torch
+    try:
+        if a.store:
+            from gs_explore.offline.batch import proxy_eval_stage
+            from gs_explore.offline.store import open_store
+            out = proxy_eval_stage(cfg, open_store(a.store), a.run, a.seed, Path(a.scratch),
+                                   a.every_s, a.top_k, time_limit_s=a.time_limit_s)
+        else:
+            if not (a.splat and a.out):
+                raise ConfigError('proxy-eval without --store needs --splat and --out')
+            from gs_explore.offline.proxy_eval import proxy_eval
+            out = proxy_eval(cfg, Path(a.run), Path(a.splat), Path(a.out), a.every_s, a.top_k,
+                             device=a.device, time_limit_s=a.time_limit_s)
+    except TimeoutError as exc:
+        logging.error('%s', exc)
+        return EXIT_TIMEOUT
+    print(out)
+    return EXIT_OK
+
+
+def _cmd_push(a) -> int:
+    from gs_explore.offline.store import open_store
+
+    src = Path(a.path)
+    if not src.exists():
+        raise ConfigError(f'push: {src} does not exist')
+    store = open_store(a.store)
+    key = a.key or f'{a.kind}/{src.name if src.is_dir() else src.stem}'
+    if store.exists(key) and not a.overwrite:
+        logging.info('%s/%s already exists; skipping (--overwrite to replace)', store.url, key)
+        return EXIT_OK
+    store.put_tree(src, key)
+    print(f'{store.url}/{key}')
     return EXIT_OK
 
 
@@ -96,12 +155,14 @@ def _cmd_selftest(a) -> int:
 
 def _cmd_replay(a) -> int:
     cfg = load_config(a.config, expect_mode='online')    # validate before importing torch
-    from gs_explore.core.determinism import seed_everything
     from gs_explore.core.runpkg import RunPackage
     from gs_explore.online.session import PlanningSession
     from gs_explore.online.transport import ReplayTransport
 
-    gen = seed_everything(cfg.seed, cfg.train.deterministic)
+    gen = None
+    if cfg.uncertainty.method == 'gaussmi':
+        from gs_explore.core.determinism import seed_everything
+        gen = seed_everything(cfg.seed, cfg.train.deterministic)
     run = RunPackage(Path(a.run))
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -111,7 +172,7 @@ def _cmd_replay(a) -> int:
     for d in decisions:
         goal = 'none' if d.goal is None else f'({d.goal[0]:.2f}, {d.goal[1]:.2f}, {d.goal[2]:.2f})'
         print(f'cycle {d.cycle:3d}  {d.reason:13s} goal {goal}  score {d.score:.4f}  '
-              f'reliable {d.done_fraction_smoothed:.2f}  gaussians {d.num_gaussians}')
+              f'reliable {d.done_fraction_smoothed:.2f}  elements {d.num_gaussians}')
     return EXIT_OK
 
 
@@ -139,15 +200,51 @@ def build_parser() -> argparse.ArgumentParser:
     al.add_argument('--reference', required=True, help="the session's held-out run package")
     al.set_defaults(func=_cmd_align)
 
-    r = sub.add_parser('retrain', help='fixed-budget retrain + evaluation (NRP Job)')
+    pr = sub.add_parser('prep', help='NRP stage 1: bag + GLIM dump from the store -> run package')
+    pr.add_argument('--config', required=True, help='offline.yaml')
+    pr.add_argument('--store', required=True, help='s3://bucket/prefix or a directory')
+    pr.add_argument('--bag', required=True, help='bag name under bags/ (its GLIM dump: bags/<bag>_glim)')
+    pr.add_argument('--run-id', required=True)
+    pr.add_argument('--arm', required=True, help='frontier | nbv | nbv_proxy | frontier3d | heldout | teleop')
+    pr.add_argument('--session', required=True)
+    pr.add_argument('--heldout', default=None, help="held-out run id to align to (omit for the held-out run itself)")
+    pr.add_argument('--scratch', default='/scratch')
+    pr.set_defaults(func=_cmd_prep)
+
+    r = sub.add_parser('retrain', help='fixed-budget retrain + evaluation (NRP stage 2)')
     r.add_argument('--config', required=True, help='offline.yaml')
-    r.add_argument('--run', required=True)
-    r.add_argument('--heldout', required=True)
-    r.add_argument('--out', required=True, help='results/<run_id>; writes seed_<s>/')
+    r.add_argument('--run', required=True, help='run package path, or run id with --store')
+    r.add_argument('--heldout', required=True, help='held-out run package path, or run id with --store')
+    r.add_argument('--out', default=None, help='results/<run_id>; writes seed_<s>/ (local mode)')
+    r.add_argument('--store', default=None, help='s3://bucket/prefix or a directory: pull inputs, push results')
+    r.add_argument('--scratch', default='/scratch')
     g = r.add_mutually_exclusive_group(required=True)
     g.add_argument('--seed', type=int)
     g.add_argument('--seed-from-env', metavar='VAR', help='e.g. JOB_COMPLETION_INDEX')
     r.set_defaults(func=_cmd_retrain)
+
+    pe = sub.add_parser('proxy-eval', help='view-count proxy vs GauSS-MI on a finished splat (NRP stage 3)')
+    pe.add_argument('--config', required=True, help='the onboard config the run used (onboard*.yaml)')
+    pe.add_argument('--run', required=True, help='run package path, or run id with --store')
+    pe.add_argument('--splat', default=None, help='point_cloud.ply from retrain (local mode)')
+    pe.add_argument('--out', default=None, help='output directory (local mode)')
+    pe.add_argument('--store', default=None, help='s3://bucket/prefix or a directory')
+    pe.add_argument('--seed', type=int, default=0, help='which retrain seed\'s splat (store mode)')
+    pe.add_argument('--scratch', default='/scratch')
+    pe.add_argument('--every-s', type=float, default=30.0,
+                    help='decision period when the run has no recorded decisions')
+    pe.add_argument('--top-k', type=int, default=5)
+    pe.add_argument('--device', default=None)
+    pe.add_argument('--time-limit-s', type=float, default=None)
+    pe.set_defaults(func=_cmd_proxy_eval)
+
+    pu = sub.add_parser('push', help='upload a bag, GLIM dump or run package to the store')
+    pu.add_argument('path', help='local directory or file')
+    pu.add_argument('--store', required=True, help='s3://bucket/prefix or a directory')
+    pu.add_argument('--kind', default='bags', choices=['bags', 'runs'], help='top-level folder')
+    pu.add_argument('--key', default=None, help='explicit key (default: <kind>/<name>)')
+    pu.add_argument('--overwrite', action='store_true')
+    pu.set_defaults(func=_cmd_push)
 
     t = sub.add_parser('train', help='build a splat from one run package (resumable; not a benchmark)')
     t.add_argument('--config', required=True, help='offline-mode config, e.g. jetson.yaml')
@@ -169,7 +266,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=_cmd_selftest)
 
     rp = sub.add_parser('replay', help='online planner, open-loop over a recorded run')
-    rp.add_argument('--config', required=True, help='online.yaml')
+    rp.add_argument('--config', required=True, help='onboard.yaml or onboard_proxy.yaml')
     rp.add_argument('--run', required=True)
     rp.add_argument('--out', required=True)
     rp.set_defaults(func=_cmd_replay)

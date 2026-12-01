@@ -19,8 +19,10 @@ setup(
     extras_require={
         # export + align: no torch, no GPU (runs on a laptop)
         'export': ['opencv-python-headless', 'rosbags>=0.10', 'scipy'],
-        # retrain evaluation (LPIPS pulls in torch/torchvision)
-        'offline': ['opencv-python-headless', 'rosbags>=0.10', 'scipy', 'lpips'],
+        # NRP batch stages: retrain evaluation (LPIPS pulls in torch/torchvision), S3 store
+        'offline': ['opencv-python-headless', 'rosbags>=0.10', 'scipy', 'lpips', 'boto3'],
+        # uploading bags to the NRP S3 bucket (gs-explore store put)
+        's3': ['boto3'],
         # GPU training/rendering; the NRP image compiles gsplat itself instead
         'train': ['torch>=2.1', 'gsplat==1.5.3'],
         'test': ['pytest'],
@@ -28,11 +30,12 @@ setup(
     zip_safe=False,
     maintainer='evanc',
     maintainer_email='evan.chou@live.com',
-    description='Off-board 3DGS mapper, GauSS-MI-style view scoring and offline retrain pipeline.',
+    description='Onboard 3DGS / view-count NBV planner and the NRP batch reconstruction pipeline.',
     license='Apache-2.0',
     entry_points={
         'console_scripts': [
             'gs-explore = gs_explore.cli:main',
+            'explorer_node = gs_explore.ros.explorer_node:main',   # needs rclpy
         ],
     },
 )

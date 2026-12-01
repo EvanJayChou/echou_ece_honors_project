@@ -156,7 +156,7 @@ def test_directional_coeffs():
 
 
 def test_gaussmi_update_equals_bruteforce():
-    cfg = load_config(CONFIG_DIR / 'online.yaml').uncertainty
+    cfg = load_config(CONFIG_DIR / 'onboard.yaml').uncertainty
     cfg.touch_min_weight = 0.0
     params = _small_model()
     intr = small_intrinsics()
@@ -185,7 +185,7 @@ def test_gaussmi_update_equals_bruteforce():
 
 
 def test_information_equals_bruteforce():
-    cfg = load_config(CONFIG_DIR / 'online.yaml').uncertainty
+    cfg = load_config(CONFIG_DIR / 'onboard.yaml').uncertainty
     params = _small_model(seed=1)
     intr = small_intrinsics()
     poses = [T for T, _, _ in scene_frames(3, intr)]
@@ -204,7 +204,7 @@ def test_information_equals_bruteforce():
 
 
 def test_done_needs_two_updates_and_smooths():
-    cfg = load_config(CONFIG_DIR / 'online.yaml').uncertainty
+    cfg = load_config(CONFIG_DIR / 'onboard.yaml').uncertainty
     cfg.done_smoothing = 0.0
     params = _small_model()
     params['reli'].data[:] = 9.0                  # all reliable
@@ -217,7 +217,7 @@ def test_done_needs_two_updates_and_smooths():
 
 # ── replay session ──
 def _online_cfg():
-    cfg = load_config(CONFIG_DIR / 'online.yaml')
+    cfg = load_config(CONFIG_DIR / 'onboard.yaml')
     cfg.devices.train = 'cpu'
     cfg.strategy.type = 'none'
     cfg.camera.image_downscale = 1

@@ -116,9 +116,22 @@ class TrainCfg:
 
 
 @dataclass
+class ProxyCfg:
+    """Per-voxel directional view counts (core/proxy.py): the no-GPU fallback."""
+    voxel_m: float = 0.10
+    saturation_views: float = 3.0        # u = exp(-views / this)
+    depth_stride: int = 8
+    unseen_pixel_value: float = 0.0      # 0 = only mapped surfaces count, like GauSS-MI
+    max_footprint_px: int = 3            # voxel splat radius cap when scoring
+
+
+@dataclass
 class UncertaintyCfg:
-    """GauSS-MI-style reliability (core/uncertainty.py). Defaults: the authors' code."""
-    method: str = 'gaussmi'
+    """What drives goal selection. gaussmi: GauSS-MI-style reliability on the live splat
+    (core/uncertainty.py; defaults are the authors' code). proxy: view counts (no GPU)."""
+    method: str = 'gaussmi'              # gaussmi | proxy
+    log_proxy: bool = False              # gaussmi: also score every candidate with the proxy
+    proxy: ProxyCfg = field(default_factory=ProxyCfg)
     lambda_L: float = 1.7
     lambda_T: float = 10.0               # paper Table II says 7.0; released code uses 10.0
     loss_rgb_weight: float = 0.95        # lambda_c in Eq 9
@@ -157,6 +170,10 @@ class MissionCfg:
 @dataclass
 class OnlineCfg:
     snapshot_every_cycles: int = 5
+    settle_s: float = 1.0                # after arriving: wait for the last GLIM-posed keyframes
+    goal_timeout_s: float = 90.0         # cancel a Nav2 goal that takes longer
+    shadow_period_s: float = 20.0        # publish_goals false: one cycle per this many seconds
+    max_idle_cycles: int = 3             # end after this many cycles in a row without a goal
 
 
 @dataclass
@@ -166,14 +183,20 @@ class ReplayCfg:
 
 @dataclass
 class RosCfg:
+    """Topics and frames of the onboard node (gs_explore/ros/explorer_node.py)."""
     keyframe_color: str = '/keyframe/color'
     keyframe_depth: str = '/keyframe/depth'
     keyframe_pose: str = '/keyframe/pose'
     keyframe_camera_info: str = '/keyframe/camera_info'
-    goal_topic: str = '/exploration/viewpoint_goal'
-    status_topic: str = '/exploration/status'
-    cycle_topic: str = '/gs_explore/cycle'
-    frame_id: str = 'map'
+    mission_topic: str = '/mission/control'      # 'start' / 'end', as for frontier_explorer
+    state_topic: str = '/mission/state'
+    goal_topic: str = '/exploration/viewpoint_goal'   # PoseStamped (nav_frame): RViz + bag
+    cycle_topic: str = '/gs_explore/cycle'       # std_msgs/String, one JSON Decision per cycle
+    nav_action: str = 'navigate_to_pose'
+    nav_frame: str = 'map'                       # Nav2's frame (slam_toolbox)
+    world_frame: str = 'glim_map'                # keyframe poses and the planning map
+    base_frame: str = 'base_link'
+    camera_frame: str = 'oakd_camera_optical_frame'
 
 
 @dataclass
@@ -183,6 +206,7 @@ class ExportCfg:
     camera_info_topic: str = '/oakd/color/camera_info'
     lidar_topic: str = '/livox/lidar'
     mission_topic: str = '/mission/control'
+    decision_topic: str = '/gs_explore/cycle'   # onboard planner decisions -> decisions.jsonl
     lidar_frame: str = 'livox_frame'     # GLIM's lidar is this physical sensor
     base_frame: str = 'base_link'
     max_pose_gap_s: float = 0.15
@@ -373,9 +397,10 @@ def _validate(cfg: Config) -> None:
             raise ConfigError('offline mode requires train.iters > 0')
         if t.wall_clock_limit_s is None:
             raise ConfigError('offline mode requires train.wall_clock_limit_s')
-    else:
+    elif cfg.uncertainty is not None and cfg.uncertainty.method == 'gaussmi':
         if not t.iters_per_cycle or t.iters_per_cycle <= 0:
-            raise ConfigError('online mode requires train.iters_per_cycle > 0')
+            raise ConfigError('online mode with uncertainty.method gaussmi requires '
+                              'train.iters_per_cycle > 0')
     if isinstance(t.scene_scale, str) and t.scene_scale != 'auto':
         raise ConfigError("train.scene_scale must be 'auto' or a number")
     if cfg.strategy.type not in ('mcmc', 'default', 'none'):
@@ -384,8 +409,13 @@ def _validate(cfg: Config) -> None:
         raise ConfigError('model.sh_degree must be in 0..4')
     if cfg.camera.image_downscale < 1:
         raise ConfigError('camera.image_downscale must be >= 1')
-    if cfg.uncertainty is not None and cfg.uncertainty.method != 'gaussmi':
-        raise ConfigError("uncertainty.method: only 'gaussmi' is implemented")
+    if cfg.uncertainty is not None:
+        u = cfg.uncertainty
+        if u.method not in ('gaussmi', 'proxy'):
+            raise ConfigError("uncertainty.method must be 'gaussmi' or 'proxy'")
+        if u.proxy.voxel_m <= 0 or u.proxy.saturation_views <= 0 or u.proxy.depth_stride < 1:
+            raise ConfigError('uncertainty.proxy: voxel_m and saturation_views must be > 0, '
+                              'depth_stride >= 1')
     if cfg.planner is not None and len(cfg.planner.obstacle_band_m) != 2:
         raise ConfigError('planner.obstacle_band_m must be [low, high]')
     if cfg.eval is not None:

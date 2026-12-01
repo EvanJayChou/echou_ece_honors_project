@@ -10,25 +10,25 @@ We benchmark **exploration policies**, not SLAM systems. The arms differ only in
 |-----|--------------------------|--------|
 | A. 2D frontier (baseline) | slam_toolbox occupancy grid (`/map`) | Implemented: `ros2_ws/src/frontier_explorer` |
 | B. 3D frontier (extension) | GLIM 3D point-cloud map (voxel frontiers / unseen 3D regions) | Not started. Added scope beyond the proposal; confirm with Prof. Silberman before building |
-| C. Uncertainty-guided NBV (contribution) | Per-Gaussian reconstruction uncertainty of the live splat (GauSS-MI-style) | Q2 (WI27) |
+| C. Uncertainty-guided NBV (contribution) | Per-Gaussian reconstruction uncertainty of a small live splat on the Jetson (GauSS-MI-style); fallback: per-voxel view-count proxy | Planner implemented (`gs_explore` `explorer_node`), not run on the rover yet |
 
 SLAM and 3DGS are not competitors: SLAM supplies poses, and 3DGS consumes them to build the splat. Don't frame results as "GLIM vs. 3DGS" or "SLAM Toolbox vs. 3DGS".
 
 ### Fair-comparison rules (apply to every arm)
 
 1. **Same localization in every arm.** Planned pose source for keyframes: GLIM 6-DoF. The EKF runs `two_d_mode`, so its camera poses are planar (fixed z, roll and pitch), which is poor for 3DGS.
-2. **The 3DGS mapper runs in every arm**, even when it doesn't pick goals, because the headline metrics need a splat.
+2. **Every arm gets the same splat:** the headline metrics come from the NRP batch reconstruction of each run's bag, never from the onboard planner's map. The planner can also run in shadow mode (scores and logs only) during frontier runs.
 3. **Same rover, Nav2 stack (Regulated Pure Pursuit, Ackermann), room, start pose and time budget.** Exploration goals reach Nav2 as ordinary goal poses; no custom motion planner.
 4. **Metrics:** coverage efficiency (explored area/volume vs. time and distance), reconstruction quality (PSNR on held-out views, geometric accuracy). PSNR doesn't apply to GLIM's point cloud, so a GLIM-map vs. splat geometry comparison is at most a secondary result.
 
 ## Architecture
 
-The design decision behind the split (and part of the honors design requirement): **only the compute-heavy 3DGS work leaves the rover**, so a Wi-Fi drop can't break localization or control.
+The design decision behind the split (and part of the honors design requirement): **the closed loop never leaves the rover**; only after-the-fact batch work runs off-board, so a Wi-Fi drop can't affect localization, control or goal selection. Changed 2026-11-30 (no lab GPU, no NRP streaming, latency): docs/3dgs_design.md §1.
 
 | Where | Runs |
 |-------|------|
-| Onboard (Jetson) | Sensor drivers, EKF (`robot_localization`), slam_toolbox, GLIM, Nav2 (planner + controller), exploration target manager (frontier → later NBV goals), `keyframe_bridge` |
-| Off-board (NRP; there is no lab GPU machine) | 3DGS mapper, uncertainty estimator, NBV selection, evaluation harness. Offline retrains run as NRP Jobs; where the live mapper runs is open (docs/3dgs_design.md §4.6) |
+| Onboard (Jetson) | Sensor drivers, EKF (`robot_localization`), slam_toolbox, GLIM + `tree_bridge`, Nav2 (planner + controller), `frontier_explorer`, `keyframe_bridge`, and the NBV planner `gs_explore explorer_node`: a small incremental splat + GauSS-MI (`onboard.yaml`, rover-splat image), or the no-GPU view-count proxy (`onboard_proxy.yaml`) if the Jetson can't keep up |
+| Off-board (NRP), batch only | After each run: bag → S3 → three Jobs (prep: export + align; retrain: the benchmark splat + metrics; proxy-eval: proxy vs GauSS-MI on that splat). Pods pull, work, push, exit (no idle pods) |
 
 **Migration status (2026-11-13):** slam_toolbox, the full Nav2 stack and `frontier_explorer` now run on the Jetson by default (`onboard.launch.py use_nav2:=true use_explorer:=true`, launched by `scripts/explore.sh`). `offboard_nav` was removed; `ros2_ws_offboard/` now holds only the 3DGS package. Off-board SLAM remains opt-in: `--offboard-slam` on the rover scripts plus `scripts/offboard.sh slam`, which reads `robot_slam/config/slam_toolbox.yaml` (the only copy). **Not yet run on hardware.** Remaining:
 - First on-Jetson run of `scripts/explore.sh`: check that all Nav2 lifecycle nodes reach `active`, then send a manual 2D Goal Pose before starting the explorer.
@@ -42,7 +42,7 @@ robot: map ─(slam_toolbox)→ odom ─(ekf_local)→ base_link ─(URDF)→ li
 GLIM:  glim_map → glim_odom → glim_imu → glim_lidar   (separate tree on purpose; see docs/glim.md "TF frames")
 ```
 
-`keyframe_bridge` currently looks up `map → oakd_camera_optical_frame`, so it uses slam_toolbox/EKF poses. Using GLIM poses for keyframes (rule 1) needs a bridge between the trees or GLIM re-framed as described in docs/glim.md. Never give `odom` or `base_link` two TF parents.
+`tree_bridge` (started by `glim.launch.py`) adds one edge, `map → glim_map`, so the trees are joined without giving `odom` or `base_link` a second parent. `keyframe_bridge` (default `pose_source:=glim`) poses keyframes in `glim_map` with GLIM 6-DoF; the planner plans in `glim_map` and sends Nav2 goals in `map` through that edge. Never give `odom` or `base_link` two TF parents.
 
 ## Roadmap
 
@@ -52,24 +52,24 @@ GLIM:  glim_map → glim_odom → glim_imu → glim_lidar   (separate tree on pu
 - [x] GLIM integrated (validated on a demo bag only)
 - [x] GLIM on live sensors: indoor test passed in manual teleop mapping (2026-11); not yet used during autonomous exploration. docs/glim.md §5 still needs the results written up
 - [x] Move SLAM/Nav2/explorer onboard (code + docs; hardware run pending)
-- [ ] GLIM 6-DoF poses → `keyframe_bridge`
-- [ ] Launch `keyframe_bridge` from the scripts and stream posed RGB-D keyframes off-board
+- [x] GLIM 6-DoF poses → `keyframe_bridge`, `tree_bridge` (code; hardware run pending)
 - [x] `gs_explore` package: mapper, GauSS-MI scoring, export/align/retrain, replay (2026-11-30; CPU-tested, not yet run on a GPU)
-- [ ] Export a real rover bag (Step 2), then a first GPU retrain on NRP
-- [ ] Live mapper transport (placement open: NRP streaming Job vs S3 stop-and-go); validate a live splat while teleoperating
+- [x] Plan change (2026-11-30): onboard planner (`explorer_node`, splat or view-count proxy), NRP batch stages over S3 (`scripts/nrp_batch.sh`). CPU-tested only
+- [ ] Export a real rover bag (Step 2), then a first batch on NRP (S3 bucket + Secret needed)
+- [ ] Jetson: build rover-splat, `selftest` with `onboard.yaml`, memory with the full stack → GauSS-MI or proxy onboard
 - [x] RViz config for GLIM output: `robot_slam/rviz/glim.rviz` (fixed frame `glim_map`, `/glim_ros/map` with Transient Local durability)
 
 **Q2 (WI27): close the loop**
-- [ ] Per-Gaussian uncertainty + NBV ranking (arm C), goals to Nav2
+- [ ] Closed-loop runs with the onboard planner (arm C), goals to Nav2; proxy-vs-GauSS-MI results from proxy-eval
 - [ ] (Optional, pending advisor OK) 3D frontier over GLIM's map (arm B)
 - [ ] Evaluation harness and benchmark runs in a shared indoor room
 
 ## Repo layout
 
-- `ros2_ws/src/`: onboard packages. `robot_slam` (launch files, EKF/Nav2/slam_toolbox/GLIM configs, URDF, RViz, `scan_relay_node`, `cmd_vel_to_ackermann_node`), `frontier_explorer`, `livox_bringup`, `livox_ros_driver2` (git submodule), `oakd_publisher`, `keyframe_bridge`, `ackermann_mux`, `vesc`, `ucsd_robocar_hub2`
-- `ros2_ws_offboard/`: `src/gs_explore` (3DGS mapper, GauSS-MI scoring, planning session, `export`/`align`/`retrain`/`replay` CLI; see its README for what is verified), `docker/Dockerfile.retrain`, `deploy/nrp/` (Job template + `nrp.env`).
+- `ros2_ws/src/`: onboard packages. `robot_slam` (launch files, EKF/Nav2/slam_toolbox/GLIM configs, URDF, RViz, `scan_relay_node`, `cmd_vel_to_ackermann_node`), `frontier_explorer`, `livox_bringup`, `livox_ros_driver2` (git submodule), `oakd_publisher`, `keyframe_bridge`, `exploration_msgs` (unused since the planner moved onboard), `ackermann_mux`, `vesc`, `ucsd_robocar_hub2`
+- `ros2_ws_offboard/`: `src/gs_explore`, which despite the folder name runs on both sides: the onboard planner node (`gs_explore.ros.explorer_node`), GauSS-MI and view-count scoring, and the NRP batch CLI (`export`/`align`/`prep`/`retrain`/`proxy-eval`/`push`/`train`/`selftest`/`replay`; see its README for what is verified). Also `docker/Dockerfile.retrain` (NRP batch image) and `deploy/nrp/` (`render_job.py` + `nrp.env`).
 - `scripts/`: one-command launchers per test; logs go to `/tmp/rover/`
-- `docker/`: dev container (`docker/dev.sh up|shell|down`); `Dockerfile.splat` (PyTorch + gsplat for offline splats on the Jetson)
+- `docker/`: dev container (`docker/dev.sh up|shell|down`); `Dockerfile.splat` (rover-splat: NGC PyTorch + gsplat + minimal ROS 2 Jazzy, for the onboard GauSS-MI planner and offline splats on the Jetson)
 - `docs/`: see the README's Documentation list. `glim.md`, `software_systems.md` and `full_stage_testing.md` are the most relevant to this plan.
 
 ## Common commands
@@ -83,9 +83,12 @@ scripts/{teleop_slam,explore}.sh --offboard-slam  # opt-in: pair with scripts/of
 ros2 topic pub --once /mission/control std_msgs/msg/String "data: start"   # start exploring ("end" to stop)
 ros2 launch robot_slam glim.launch.py             # GLIM (GPU); use_gpu:=false for CPU fallback
 scripts/record.sh [--no-images]                   # MCAP bag into bags/ for offline GLIM/3DGS
-python -m gs_explore export|align|retrain|train|selftest|replay   # 3DGS pipeline (ros2_ws_offboard/src/gs_explore)
-scripts/splat_from_bag.sh [--selftest] bags/<bag>  # Jetson host, robot stack stopped: GLIM -> export -> splat (offline)
-scripts/nrp_retrain.sh <run> --heldout <id> [--dry-run]   # submit a retrain Job to NRP
+scripts/nbv_explore.sh [--proxy] [--shadow]      # NBV exploration (arm C); --proxy = no-GPU planner in the dev container
+scripts/gs_mapper.sh [--shadow]                   # Jetson HOST: the GauSS-MI planner (rover-splat image), with nbv_explore.sh
+scripts/record.sh --benchmark --arm <frontier|nbv|nbv_proxy|heldout>   # benchmark bag (incl. /gs_explore/cycle)
+python -m gs_explore export|align|prep|retrain|proxy-eval|push|train|selftest|replay   # ros2_ws_offboard/src/gs_explore
+scripts/splat_from_bag.sh [--selftest|--glim-only] bags/<bag>  # Jetson host, stack stopped: GLIM [-> export -> splat]
+scripts/nrp_batch.sh bags/<bag> --arm A --session S --heldout RUN [--dry-run|--upload-only|--skip-upload]   # NRP batch
 ```
 
 ## Conventions

@@ -4,11 +4,12 @@
   <name>gs_explore</name>
   <version>0.1.0</version>
   <description>
-    Off-board 3D Gaussian Splatting mapper for uncertainty-guided exploration:
-    a gsplat-based mapper with GauSS-MI-style per-Gaussian reliability, next-best-view
-    scoring, and the offline export / align / retrain pipeline that produces the
-    benchmark metrics. Design: docs/3dgs_design.md. The core has no ROS dependency, so
-    the same code runs in NRP batch Jobs (pip install) and, later, as a ROS 2 node.
+    Uncertainty-guided exploration with 3D Gaussian Splatting. Onboard (Jetson): a
+    small incremental gsplat splat with GauSS-MI-style reliability, or a per-voxel
+    view-count proxy, picks next-best-view goals for Nav2 (explorer_node). Off-board
+    (NRP batch Jobs): export / align / retrain / proxy-eval on the recorded bag produce
+    every reported metric. Design: docs/3dgs_design.md. Only gs_explore.ros needs ROS;
+    the rest is pip-installable for NRP.
   </description>
   <maintainer email="evan.chou@live.com">evanc</maintainer>
   <license>Apache-2.0</license>
@@ -17,6 +18,15 @@
        opencv-python-headless, rosbags, scipy, lpips are not rosdep keys on every platform. -->
   <exec_depend>python3-numpy</exec_depend>
   <exec_depend>python3-yaml</exec_depend>
+  <exec_depend>python3-scipy</exec_depend>
+  <!-- explorer_node only -->
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>tf2_ros_py</exec_depend>
+  <exec_depend>action_msgs</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>nav2_msgs</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
 
   <test_depend>python3-pytest</test_depend>
 

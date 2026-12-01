@@ -65,6 +65,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential cmake git \
         python3-pip python3-colcon-common-extensions python3-rosdep \
         python3-serial python3-numpy \
+        python3-scipy python3-opencv \
         iputils-ping usbutils iproute2 \
         libusb-1.0-0 udev \
         libapr1-dev libpcl-dev \

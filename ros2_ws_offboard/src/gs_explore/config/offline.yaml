@@ -19,7 +19,7 @@ camera:
   depth_max_m: 6.0
   image_downscale: 1       # full 1280x720
 
-keyframes:                 # SAME rule as online.yaml
+keyframes:                 # SAME rule as onboard.yaml
   min_translation_m: 0.15
   min_rotation_rad: 0.20
   min_laplacian_var: 100.0 # skip blurry frames (variance of the Laplacian below this)
@@ -44,8 +44,8 @@ strategy:
 
 train:
   iters: 30000             # fixed budget; no early stopping
-  # NRP pods live at most 1 h (deploy/nrp/retrain-job.yaml). 45 min of training leaves
-  # ~15 min for loading and evaluation. Hitting this FAILS the run (exit 3), never a
+  # NRP pods live at most 1 h (deploy/nrp/render_job.py). 45 min of training leaves
+  # ~15 min for download, evaluation and upload. Hitting this FAILS the run (exit 3), never a
   # quietly shorter run. If the budget doesn't fit, split into checkpointed stages.
   wall_clock_limit_s: 2700
   scene_scale: auto
@@ -70,6 +70,7 @@ export:                    # `gs-explore export` (bag + GLIM dump -> run package
   camera_info_topic: /oakd/color/camera_info
   lidar_topic: /livox/lidar
   mission_topic: /mission/control
+  decision_topic: /gs_explore/cycle   # onboard planner decisions -> decisions.jsonl
   lidar_frame: livox_frame
   base_frame: base_link
   max_pose_gap_s: 0.15     # drop frames this far from any GLIM trajectory sample

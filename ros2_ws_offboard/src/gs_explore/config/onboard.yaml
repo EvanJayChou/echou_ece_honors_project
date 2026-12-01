@@ -1,0 +1,132 @@
+# gs_explore ONBOARD planner on the Jetson Orin Nano (arm C): a small, incremental splat
+# whose only job is GauSS-MI uncertainty good enough to pick the next viewpoint. It does
+# not need to look good, and no reported metric comes from it (those come from the NRP
+# batch reconstruction of the bag, offline.yaml). Design: docs/3dgs_design.md §4.
+# Schema: gs_explore/core/config.py (strict: unknown keys are errors).
+#
+# Sized for 8 GB shared with GLIM, slam_toolbox and Nav2. First guesses: measure with
+# `python -m gs_explore selftest --config <this>` and a replay, then tune. If it doesn't
+# fit or keep up, use onboard_proxy.yaml (same planner, no GPU).
+
+schema_version: 1
+mode: online
+seed: 0
+
+devices:
+  train: cuda:0
+  score: null              # same device
+
+camera:
+  depth_scale: 0.001       # 16UC1 mm -> m
+  depth_min_m: 0.3
+  depth_max_m: 6.0         # indoor room
+  image_downscale: 4       # 1280x720 -> 320x180
+
+keyframes:                 # SAME rule as offline.yaml (core/keyframes.py)
+  min_translation_m: 0.15
+  min_rotation_rad: 0.20
+  min_laplacian_var: null
+
+model:
+  sh_degree: 0             # view-independent color
+  init:
+    source: depth
+    pixel_stride: 4        # at 320x180: up to 3600 new Gaussians per keyframe
+    opacity: 0.1
+  max_gaussians: 150000
+
+strategy:
+  type: mcmc               # hard cap = predictable memory and cycle time
+  params:
+    cap_max: 150000
+    refine_every: 100
+    refine_start_iter: 300
+    refine_stop_iter: 100000000   # online training never "finishes"
+  opacity_reg: 0.01
+  scale_reg: 0.01
+
+train:
+  iters_per_cycle: 300
+  cycle_time_limit_s: 20   # the cycle stops training early (logged) past this
+  window:
+    recent_keyframes: 10
+    random_fraction: 0.5
+  scene_scale: 5.0         # meters; fixed online (a room)
+  sh_degree_interval: 1000
+  packed: true             # lower memory
+  deterministic: false     # speed over bit-reproducibility; nothing reported comes from here
+  loss:
+    lambda_dssim: 0.2
+    lambda_depth: 0.1
+  lr:
+    means: 1.6e-4
+    means_final_factor: 1.0   # constant online
+    scales: 5.0e-3
+    quats: 1.0e-3
+    opacities: 5.0e-2
+    sh0: 2.5e-3
+    shN: 1.25e-4
+
+uncertainty:
+  method: gaussmi          # GauSS-MI on the live splat (core/uncertainty.py)
+  log_proxy: true          # also score every candidate with the view-count proxy (§4.7)
+  proxy:
+    voxel_m: 0.10
+    saturation_views: 3.0
+    depth_stride: 8
+    unseen_pixel_value: 0.0
+    max_footprint_px: 3
+  lambda_L: 1.7
+  lambda_T: 10.0           # paper Table II: 7.0; released config: 10.0
+  loss_rgb_weight: 0.95
+  min_loss: 1.0e-4
+  logodds_clip: 10.0
+  touch_min_weight: 5.0
+  render_downscale: 2      # candidates rendered at 160x90
+  done_prob: 0.7           # tau
+  done_fraction: 0.75      # phi
+  done_smoothing: 0.95
+
+planner:
+  publish_goals: true      # false in the frontier arm: score and log only (shadow mode)
+  grid_resolution_m: 0.05
+  grid_extent_m: 30.0
+  obstacle_band_m: [0.05, 0.6]
+  depth_stride: 8
+  footprint_inflation_m: 0.35
+  candidate_spacing_m: 0.5
+  headings: 8
+  min_goal_separation_m: 0.7
+  max_candidates: 120
+  score_batch: 8
+  info_weight: 1.0
+  distance_weight: 0.0
+
+mission:
+  time_budget_s: 600
+  max_cycles: null
+
+online:
+  snapshot_every_cycles: 5
+  settle_s: 1.0
+  goal_timeout_s: 90.0
+  shadow_period_s: 20.0
+  max_idle_cycles: 3
+
+replay:
+  cycle_period_s: 30.0
+
+ros:
+  keyframe_color: /keyframe/color
+  keyframe_depth: /keyframe/depth
+  keyframe_pose: /keyframe/pose
+  keyframe_camera_info: /keyframe/camera_info
+  mission_topic: /mission/control
+  state_topic: /mission/state
+  goal_topic: /exploration/viewpoint_goal
+  cycle_topic: /gs_explore/cycle
+  nav_action: navigate_to_pose
+  nav_frame: map
+  world_frame: glim_map
+  base_frame: base_link
+  camera_frame: oakd_camera_optical_frame

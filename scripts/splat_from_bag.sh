@@ -10,6 +10,7 @@
 #
 # Usage:
 #   scripts/splat_from_bag.sh <bag> [--run-id ID] [--iters N] [--config FILE] [--force]
+#   scripts/splat_from_bag.sh <bag> --glim-only            # step 1 only (before scripts/nrp_batch.sh)
 #   scripts/splat_from_bag.sh --selftest [--config FILE]   # GPU check: does gsplat work here?
 #
 #   <bag>        bag directory (or .mcap) inside this checkout, e.g. bags/rover_20261201_1530
@@ -43,9 +44,9 @@ PKG_REL=ros2_ws_offboard/src/gs_explore
 CONFIG="$PKG_REL/config/jetson.yaml"
 MIN_FREE_MB=5000
 
-usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; }
 
-BAG="" RUN_ID="" ITERS="" FORCE=false SELFTEST=false
+BAG="" RUN_ID="" ITERS="" FORCE=false SELFTEST=false GLIM_ONLY=false
 while [ $# -gt 0 ]; do
     case "$1" in
         --run-id)   RUN_ID="${2:-}"; shift 2 ;;
@@ -53,6 +54,7 @@ while [ $# -gt 0 ]; do
         --config)   CONFIG="${2:-}"; shift 2 ;;
         --force)    FORCE=true; shift ;;
         --selftest) SELFTEST=true; shift ;;
+        --glim-only) GLIM_ONLY=true; shift ;;
         -h|--help)  usage; exit 0 ;;
         -*)         err "Unknown flag: $1"; usage; exit 1 ;;
         *)          [ -z "$BAG" ] || { err "Only one bag allowed"; exit 1; }; BAG="$1"; shift ;;
@@ -61,7 +63,7 @@ done
 
 # ── checks ─────────────────────────────────────────────────────────────────────
 command -v docker >/dev/null || { err "docker not found: run this on the Jetson host, not inside a container"; exit 1; }
-docker image inspect "$SPLAT_IMAGE" >/dev/null 2>&1 || {
+[ "$GLIM_ONLY" = true ] || docker image inspect "$SPLAT_IMAGE" >/dev/null 2>&1 || {
     err "image $SPLAT_IMAGE not found. Build it on the Jetson:"
     err "  docker build -f docker/Dockerfile.splat -t $SPLAT_IMAGE docker/"
     exit 1; }
@@ -131,6 +133,7 @@ else
     [ -f "$REPO_ROOT/$DUMP_REL/traj_lidar.txt" ] || { err "GLIM wrote no traj_lidar.txt"; exit 1; }
     ok "GLIM done"
 fi
+[ "$GLIM_ONLY" = true ] && exit 0
 
 # ── 2. export ──────────────────────────────────────────────────────────────────
 if [ -f "$REPO_ROOT/$RUN_REL/manifest.yaml" ]; then
