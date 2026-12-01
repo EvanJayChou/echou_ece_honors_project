@@ -3,6 +3,8 @@
   export   sensor bag + GLIM dump -> run package            (any machine; no ROS needed)
   align    ICP a run's map to the held-out session's map    (any machine)
   retrain  fixed-budget training + evaluation of one run    (GPU; the NRP Job command)
+  train    build a splat from one run, resumable           (GPU; e.g. on the Jetson)
+  selftest synthetic scene through gsplat + the trainer     (GPU; "does this device work?")
   replay   run the online planner open-loop over a run       (GPU)
 
 Exit codes: 0 success (or already DONE), 1 error, 2 invalid config or arguments,
@@ -67,6 +69,31 @@ def _cmd_retrain(a) -> int:
     return EXIT_OK
 
 
+def _cmd_train(a) -> int:
+    cfg = load_config(a.config, expect_mode='offline')   # validate before importing torch
+    from gs_explore.core.trainer import TrainingTimeout
+    from gs_explore.offline.train_splat import train_splat
+
+    try:
+        out = train_splat(cfg, Path(a.run), Path(a.out), a.seed, a.holdout_every,
+                          a.checkpoint_every, a.iters)
+    except TrainingTimeout as exc:
+        logging.error('%s (checkpoint kept: re-run the same command to continue)', exc)
+        return EXIT_TIMEOUT
+    print(out)
+    return EXIT_OK
+
+
+def _cmd_selftest(a) -> int:
+    cfg = load_config(a.config)
+    from gs_explore.core.selftest import run_selftest
+
+    res = run_selftest(cfg, a.device, a.iters, width=a.width, height=a.height)
+    for k, v in res.items():
+        print(f'{k:16s} {v:.3f}' if isinstance(v, float) else f'{k:16s} {v}')
+    return EXIT_OK if res['passed'] else EXIT_ERROR
+
+
 def _cmd_replay(a) -> int:
     cfg = load_config(a.config, expect_mode='online')    # validate before importing torch
     from gs_explore.core.determinism import seed_everything
@@ -121,6 +148,25 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument('--seed', type=int)
     g.add_argument('--seed-from-env', metavar='VAR', help='e.g. JOB_COMPLETION_INDEX')
     r.set_defaults(func=_cmd_retrain)
+
+    t = sub.add_parser('train', help='build a splat from one run package (resumable; not a benchmark)')
+    t.add_argument('--config', required=True, help='offline-mode config, e.g. jetson.yaml')
+    t.add_argument('--run', required=True)
+    t.add_argument('--out', required=True, help='output directory (checkpoint, PLY, renders)')
+    t.add_argument('--seed', type=int, default=0)
+    t.add_argument('--iters', type=int, default=None, help='override train.iters')
+    t.add_argument('--holdout-every', type=int, default=8,
+                   help='every N-th keyframe is a test view (0 = none)')
+    t.add_argument('--checkpoint-every', type=int, default=1000)
+    t.set_defaults(func=_cmd_train)
+
+    s = sub.add_parser('selftest', help='synthetic scene through gsplat + the trainer (GPU check)')
+    s.add_argument('--config', required=True, help='config whose model/strategy to test')
+    s.add_argument('--device', default='cuda:0')
+    s.add_argument('--iters', type=int, default=500)
+    s.add_argument('--width', type=int, default=160)
+    s.add_argument('--height', type=int, default=120)
+    s.set_defaults(func=_cmd_selftest)
 
     rp = sub.add_parser('replay', help='online planner, open-loop over a recorded run')
     rp.add_argument('--config', required=True, help='online.yaml')

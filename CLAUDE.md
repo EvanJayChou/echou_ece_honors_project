@@ -69,7 +69,7 @@ GLIM:  glim_map → glim_odom → glim_imu → glim_lidar   (separate tree on pu
 - `ros2_ws/src/`: onboard packages. `robot_slam` (launch files, EKF/Nav2/slam_toolbox/GLIM configs, URDF, RViz, `scan_relay_node`, `cmd_vel_to_ackermann_node`), `frontier_explorer`, `livox_bringup`, `livox_ros_driver2` (git submodule), `oakd_publisher`, `keyframe_bridge`, `ackermann_mux`, `vesc`, `ucsd_robocar_hub2`
 - `ros2_ws_offboard/`: `src/gs_explore` (3DGS mapper, GauSS-MI scoring, planning session, `export`/`align`/`retrain`/`replay` CLI; see its README for what is verified), `docker/Dockerfile.retrain`, `deploy/nrp/` (Job template + `nrp.env`).
 - `scripts/`: one-command launchers per test; logs go to `/tmp/rover/`
-- `docker/`: dev container (`docker/dev.sh up|shell|down`)
+- `docker/`: dev container (`docker/dev.sh up|shell|down`); `Dockerfile.splat` (PyTorch + gsplat for offline splats on the Jetson)
 - `docs/`: see the README's Documentation list. `glim.md`, `software_systems.md` and `full_stage_testing.md` are the most relevant to this plan.
 
 ## Common commands
@@ -83,7 +83,8 @@ scripts/{teleop_slam,explore}.sh --offboard-slam  # opt-in: pair with scripts/of
 ros2 topic pub --once /mission/control std_msgs/msg/String "data: start"   # start exploring ("end" to stop)
 ros2 launch robot_slam glim.launch.py             # GLIM (GPU); use_gpu:=false for CPU fallback
 scripts/record.sh [--no-images]                   # MCAP bag into bags/ for offline GLIM/3DGS
-python -m gs_explore export|align|retrain|replay   # 3DGS pipeline (ros2_ws_offboard/src/gs_explore)
+python -m gs_explore export|align|retrain|train|selftest|replay   # 3DGS pipeline (ros2_ws_offboard/src/gs_explore)
+scripts/splat_from_bag.sh [--selftest] bags/<bag>  # Jetson host, robot stack stopped: GLIM -> export -> splat (offline)
 scripts/nrp_retrain.sh <run> --heldout <id> [--dry-run]   # submit a retrain Job to NRP
 ```
 

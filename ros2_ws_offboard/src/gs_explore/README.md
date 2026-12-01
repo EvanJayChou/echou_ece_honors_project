@@ -9,8 +9,8 @@ The off-board 3D Gaussian Splatting package: a gsplat-based mapper, GauSS-MI-sty
 | `gs_explore/core/` | Config schema, geometry, the shared keyframe rule, run-package format, occupancy grid, Gaussian model, training loop, GauSS-MI reliability, candidate viewpoints, metrics | NumPy; PyTorch + gsplat for anything that renders |
 | `gs_explore/offline/` | `export` (bag + GLIM dump → run package), `align` (ICP to the held-out session), `retrain` (fixed budget + evaluation; the NRP Job) | `export`/`align`: no PyTorch, no GPU |
 | `gs_explore/online/` | The planning session (one stop-and-go cycle per call) and the transport interface. `ReplayTransport` replays a recorded run; the rover↔NRP bridge is not built yet | GPU |
-| `config/` | `online.yaml`, `offline.yaml`; loading is strict (unknown keys are errors) | |
-| `test/` | 37 tests on a synthetic room and synthetic rover bag | CPU only |
+| `config/` | `online.yaml`, `offline.yaml` (the benchmark), `jetson.yaml` (splats on the Jetson); loading is strict (unknown keys are errors) | |
+| `test/` | 42 tests on a synthetic room and synthetic rover bag | CPU only |
 
 Commands (`gs-explore` after `pip install`, or `python -m gs_explore` anywhere):
 
@@ -18,6 +18,8 @@ Commands (`gs-explore` after `pip install`, or `python -m gs_explore` anywhere):
 export   sensor bag + GLIM dump -> run package            (any machine; no ROS needed)
 align    ICP a run's map to the held-out session's map    (any machine)
 retrain  fixed-budget training + evaluation of one run    (GPU; the NRP Job command)
+train    build a splat from one run, resumable           (GPU; e.g. on the Jetson)
+selftest synthetic scene through gsplat + the trainer     (GPU; "does this device work?")
 replay   run the online planner open-loop over a run       (GPU)
 ```
 
@@ -60,6 +62,24 @@ Without `start`/`end` on `/mission/control` (a teleop bag), the whole bag is the
 python -m gs_explore align --config .../offline.yaml --run runs/<run> --reference runs/<heldout>
 scripts/nrp_retrain.sh <run> --heldout <heldout> --dry-run      # then without --dry-run
 ```
+
+## Building a splat on the Jetson (offline)
+
+The Orin Nano's GPU can train a splat from a recorded bag. It's slow and not real time, but needs no network or NRP. One command, run on the Jetson **host** with the robot stack stopped:
+
+```bash
+docker build -f docker/Dockerfile.splat -t rover-splat:latest docker/   # once; long compile
+scripts/splat_from_bag.sh --selftest                                    # does gsplat work here? how fast?
+scripts/splat_from_bag.sh bags/<bag>                                    # GLIM -> export -> train
+```
+
+Outputs: `bags/<bag>_glim/` (GLIM poses), `runs/<bag>/` (run package) and `splats/<bag>/`. The last holds `point_cloud.ply` (standard 3DGS PLY, viewable in common splat viewers), `renders/` (ground truth | render for held-back frames) and `metrics.json`. Steps that already finished are skipped on a re-run, and training resumes from its checkpoint, so an interrupted run (or exit code 3, the time limit) just needs the same command again.
+
+- **Config:** `config/jetson.yaml`: 640×360 training images, SH degree 1, at most 400k Gaussians, 10k iterations. These are first guesses for 8 GB of shared memory. Run `--selftest` first and scale `train.iters` (or `--iters`) to the iterations per second it reports.
+- **Image:** `docker/Dockerfile.splat` is NGC PyTorch 26.05 (CUDA 13.2.1, not above the host's 13.2.2) plus gsplat compiled for the Orin's sm_87. Only dependencies are in it; the code is mounted from this checkout, so edits need no rebuild.
+- **Not a benchmark.** The PSNR in `metrics.json` comes from frames of the same run at their GLIM poses: a sanity check. Benchmark numbers come only from `retrain` with `offline.yaml` on NRP.
+
+Not yet run on the Jetson: the image build (gsplat 1.5.3 against CUDA 13.2 is untested), the self-test, and real training speed.
 
 ## Tests
 

@@ -68,6 +68,17 @@ def make_view(rgb: np.ndarray, depth_m: np.ndarray, intr: Intrinsics, T_world_ca
     )
 
 
+def views_from_package(pkg, indices: Sequence[int], cfg: Config, device,
+                       T_fix: Optional[np.ndarray] = None) -> List[TrainView]:
+    """Load frames of a RunPackage as TrainViews (optionally re-framed: T_fix @ T_world_cam)."""
+    out = []
+    for i in indices:
+        T = pkg.frames[i].T_world_cam if T_fix is None else T_fix @ pkg.frames[i].T_world_cam
+        out.append(make_view(pkg.load_rgb(i), pkg.load_depth_m(i), pkg.intrinsics, T,
+                             cfg.camera.image_downscale, device, pkg.frames[i].stamp_ns))
+    return out
+
+
 @dataclass
 class StepStats:
     iters: int = 0

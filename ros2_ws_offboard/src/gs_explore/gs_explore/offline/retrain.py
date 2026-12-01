@@ -32,20 +32,13 @@ from gs_explore.core.metrics import (Lpips, ObservedCoverage, auc, crop_to_bound
                                      reconstruction_completeness, ssim)
 from gs_explore.core.render import RenderFn
 from gs_explore.core.runpkg import RunPackage
-from gs_explore.core.trainer import Trainer, TrainView, make_view
+from gs_explore.core.trainer import Trainer, TrainView, views_from_package
 
 log = logging.getLogger(__name__)
 LOG_EVERY = 500
 
 
-def _views(pkg: RunPackage, indices: List[int], cfg: Config, device,
-           T_fix: np.ndarray = None) -> List[TrainView]:
-    out = []
-    for i in indices:
-        T = pkg.frames[i].T_world_cam if T_fix is None else T_fix @ pkg.frames[i].T_world_cam
-        out.append(make_view(pkg.load_rgb(i), pkg.load_depth_m(i), pkg.intrinsics, T,
-                             cfg.camera.image_downscale, device, pkg.frames[i].stamp_ns))
-    return out
+_views = views_from_package
 
 
 def _sharpness(pkg: RunPackage, needed: bool):
