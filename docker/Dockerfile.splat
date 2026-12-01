@@ -1,0 +1,38 @@
+# Gaussian Splatting on the Jetson Orin Nano: PyTorch + gsplat + bag reader. No ROS.
+# Used by scripts/splat_from_bag.sh. The gs_explore code is NOT baked in: the script
+# mounts this checkout, so code changes need no rebuild.
+#
+# Build ON THE JETSON (gsplat is compiled for its GPU), from the repo root:
+#   docker build -f docker/Dockerfile.splat -t rover-splat:latest docker/
+# Expect a large base download (~10+ GB) and a long gsplat compile; stop the robot
+# stack first so the compiler has memory.
+#
+# Base: NVIDIA's NGC PyTorch image, which runs on the Orin under JetPack 7.2 (SBSA
+# CUDA stack, docs/docker.md). 26.05 is the newest release whose CUDA (13.2.1) does not
+# exceed the host's (JetPack 7.2.1: 13.2.2). Its PyTorch kernels are built for
+# sm_80/sm_86, which run on the Orin's sm_87. gsplat is compiled here for sm_87.
+# Before moving to a newer base, check its CUDA_VERSION against
+# /usr/local/cuda/version.json on the host.
+
+ARG BASE_IMAGE=nvcr.io/nvidia/pytorch:26.05-py3
+FROM ${BASE_IMAGE}
+
+ARG GSPLAT_VERSION=1.5.3
+# MAX_JOBS keeps the CUDA compile within the Orin Nano's 8 GB.
+ENV TORCH_CUDA_ARCH_LIST="8.7" \
+    MAX_JOBS=2 \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONUNBUFFERED=1 \
+    CUBLAS_WORKSPACE_CONFIG=:4096:8
+
+RUN pip install ninja \
+ && pip install --no-build-isolation \
+      "git+https://github.com/nerfstudio-project/gsplat.git@v${GSPLAT_VERSION}"
+
+# Bag reading and image I/O. Keep the base image's numpy/scipy/OpenCV if present.
+RUN pip install "rosbags>=0.10" pyyaml \
+ && (python -c "import scipy" 2>/dev/null || pip install scipy) \
+ && (python -c "import cv2" 2>/dev/null || pip install opencv-python-headless)
+
+LABEL rover.splat.versions="base=${BASE_IMAGE} gsplat=${GSPLAT_VERSION} arch=8.7"
+WORKDIR /work

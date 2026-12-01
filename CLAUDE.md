@@ -28,9 +28,9 @@ The design decision behind the split (and part of the honors design requirement)
 | Where | Runs |
 |-------|------|
 | Onboard (Jetson) | Sensor drivers, EKF (`robot_localization`), slam_toolbox, GLIM, Nav2 (planner + controller), exploration target manager (frontier → later NBV goals), `keyframe_bridge` |
-| Off-board (GPU machine) | 3DGS mapper, uncertainty estimator, NBV selection, evaluation harness |
+| Off-board (NRP; there is no lab GPU machine) | 3DGS mapper, uncertainty estimator, NBV selection, evaluation harness. Offline retrains run as NRP Jobs; where the live mapper runs is open (docs/3dgs_design.md §4.6) |
 
-**Migration status (2026-11-13):** slam_toolbox, the full Nav2 stack and `frontier_explorer` now run on the Jetson by default (`onboard.launch.py use_nav2:=true use_explorer:=true`, launched by `scripts/explore.sh`). `offboard_nav` was removed; `ros2_ws_offboard/` is empty and reserved for 3DGS. Off-board SLAM remains opt-in: `--offboard-slam` on the rover scripts plus `scripts/offboard.sh slam`, which reads `robot_slam/config/slam_toolbox.yaml` (the only copy). **Not yet run on hardware.** Remaining:
+**Migration status (2026-11-13):** slam_toolbox, the full Nav2 stack and `frontier_explorer` now run on the Jetson by default (`onboard.launch.py use_nav2:=true use_explorer:=true`, launched by `scripts/explore.sh`). `offboard_nav` was removed; `ros2_ws_offboard/` now holds only the 3DGS package. Off-board SLAM remains opt-in: `--offboard-slam` on the rover scripts plus `scripts/offboard.sh slam`, which reads `robot_slam/config/slam_toolbox.yaml` (the only copy). **Not yet run on hardware.** Remaining:
 - First on-Jetson run of `scripts/explore.sh`: check that all Nav2 lifecycle nodes reach `active`, then send a manual 2D Goal Pose before starting the explorer.
 - Measure memory with GLIM + slam_toolbox + Nav2 + explorer together (`jtop`/`tegrastats` on the host). GLIM alone peaked at 3.1 GB of 7.3 GB on the demo bag. If it doesn't fit, move GLIM off-board, not SLAM.
 - Update `docs/software_systems.md` and `docs/full_stage_testing.md` to match.
@@ -54,7 +54,9 @@ GLIM:  glim_map → glim_odom → glim_imu → glim_lidar   (separate tree on pu
 - [x] Move SLAM/Nav2/explorer onboard (code + docs; hardware run pending)
 - [ ] GLIM 6-DoF poses → `keyframe_bridge`
 - [ ] Launch `keyframe_bridge` from the scripts and stream posed RGB-D keyframes off-board
-- [ ] Online 3DGS mapper on the GPU machine; validate a live splat while teleoperating
+- [x] `gs_explore` package: mapper, GauSS-MI scoring, export/align/retrain, replay (2026-11-30; CPU-tested, not yet run on a GPU)
+- [ ] Export a real rover bag (Step 2), then a first GPU retrain on NRP
+- [ ] Live mapper transport (placement open: NRP streaming Job vs S3 stop-and-go); validate a live splat while teleoperating
 - [x] RViz config for GLIM output: `robot_slam/rviz/glim.rviz` (fixed frame `glim_map`, `/glim_ros/map` with Transient Local durability)
 
 **Q2 (WI27): close the loop**
@@ -65,22 +67,25 @@ GLIM:  glim_map → glim_odom → glim_imu → glim_lidar   (separate tree on pu
 ## Repo layout
 
 - `ros2_ws/src/`: onboard packages. `robot_slam` (launch files, EKF/Nav2/slam_toolbox/GLIM configs, URDF, RViz, `scan_relay_node`, `cmd_vel_to_ackermann_node`), `frontier_explorer`, `livox_bringup`, `livox_ros_driver2` (git submodule), `oakd_publisher`, `keyframe_bridge`, `ackermann_mux`, `vesc`, `ucsd_robocar_hub2`
-- `ros2_ws_offboard/`: empty, reserved for the 3DGS mapper / uncertainty / NBV packages.
+- `ros2_ws_offboard/`: `src/gs_explore` (3DGS mapper, GauSS-MI scoring, planning session, `export`/`align`/`retrain`/`replay` CLI; see its README for what is verified), `docker/Dockerfile.retrain`, `deploy/nrp/` (Job template + `nrp.env`).
 - `scripts/`: one-command launchers per test; logs go to `/tmp/rover/`
-- `docker/`: dev container (`docker/dev.sh up|shell|down`)
+- `docker/`: dev container (`docker/dev.sh up|shell|down`); `Dockerfile.splat` (PyTorch + gsplat for offline splats on the Jetson)
 - `docs/`: see the README's Documentation list. `glim.md`, `software_systems.md` and `full_stage_testing.md` are the most relevant to this plan.
 
 ## Common commands
 
 ```bash
 docker/dev.sh up && docker/dev.sh shell          # dev container on the Jetson
-scripts/build.sh onboard                          # offboard is a no-op until 3DGS lands
+scripts/build.sh onboard                          # offboard builds gs_explore (pip deps per its README)
 scripts/teleop_slam.sh [--joy] [--rviz]           # teleop + onboard slam_toolbox
 scripts/explore.sh [--auto-start] [--rviz]        # frontier exploration, all on the Jetson
 scripts/{teleop_slam,explore}.sh --offboard-slam  # opt-in: pair with scripts/offboard.sh slam on the GPU machine
 ros2 topic pub --once /mission/control std_msgs/msg/String "data: start"   # start exploring ("end" to stop)
 ros2 launch robot_slam glim.launch.py             # GLIM (GPU); use_gpu:=false for CPU fallback
 scripts/record.sh [--no-images]                   # MCAP bag into bags/ for offline GLIM/3DGS
+python -m gs_explore export|align|retrain|train|selftest|replay   # 3DGS pipeline (ros2_ws_offboard/src/gs_explore)
+scripts/splat_from_bag.sh [--selftest] bags/<bag>  # Jetson host, robot stack stopped: GLIM -> export -> splat (offline)
+scripts/nrp_retrain.sh <run> --heldout <id> [--dry-run]   # submit a retrain Job to NRP
 ```
 
 ## Conventions

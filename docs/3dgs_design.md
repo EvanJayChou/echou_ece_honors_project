@@ -1,10 +1,10 @@
 # <div align="center">3DGS Mapper and Evaluation Design</div>
 
-Status: **design, approved direction (2026-11-14), not implemented.** Scope: indoor room only.
+Status: **design approved (2026-11-14). `gs_explore` package implemented (2026-11-30); tested on CPU only, see its [README](../ros2_ws_offboard/src/gs_explore/README.md) for what is and isn't verified.** Scope: indoor room only.
 
 This document covers the off-board 3D Gaussian Splatting (3DGS) mapper and how one codebase serves two modes:
 
-- **Online:** on the lab's dual-4090 machine, closes the exploration loop.
+- **Online:** closes the exploration loop. Where it runs is open: there is no lab GPU machine (2026-11-23), so it will run on NRP through a transport still to be designed (§4.6).
 - **Offline:** batch retrains on NRP that produce every reported metric.
 
 For the research question and the fair-comparison rules, see [CLAUDE.md](../CLAUDE.md).
@@ -18,8 +18,8 @@ For the research question and the fair-comparison rules, see [CLAUDE.md](../CLAU
 | Pose source | GLIM 6-DoF everywhere: live GLIM online, **offline GLIM re-run** for every retrain | Rule 1. Running offline GLIM on every arm's own bag makes the pose estimator identical across arms. |
 | Middleware | Fast DDS (Jazzy default), unchanged | Already working. Raw images never cross Wi-Fi in this design. |
 | Metrics | Computed **only** from offline retrains | Wi-Fi drops and online compute limits can't affect the scores. |
-| Platform | Ubuntu 24.04 + ROS 2 Jazzy on the Jetson and the lab machine. NRP images need no ROS | The offline retrain reads a ROS-free "run package" (§6). |
-| Compute placement | **Online mapping on the lab's 4090s. Offline retrains on NRP A100s.** No real-time mapping on NRP | §6.2. A live session needs a GPU pod up and waiting for the rover the whole time. That breaks the A100 access terms (temporary pods only, ≤ 1 h each, no idle waiting) and NRP's utilization rules. It would also route DDS through the internet and Kubernetes networking. Online map quality isn't scored anyway; it only has to be good enough to plan with. The A100s' 80 GB earns its keep in the offline retrains that produce the metrics. |
+| Platform | Ubuntu 24.04 + ROS 2 Jazzy on the Jetson. NRP images need no ROS | The offline retrain reads a ROS-free "run package" (§6). |
+| Compute placement | **Offline retrains on NRP A100s.** Live mapper: **open** (§4.6) | The 2026-11-23 plan put the live mapper on a lab 4090 machine, which doesn't exist. Options under review: one streaming Job per run on an ordinary NRP GPU (admins asked whether that's within policy), or stop-and-go cycles through S3. Either way it's a new `Transport`; the session and `core/` don't change. |
 
 ## 2. Prerequisites in the onboard stack
 
@@ -44,48 +44,50 @@ For the research question and the fair-comparison rules, see [CLAUDE.md](../CLAU
 ## 3. Module layout
 
 ```
-ros2_ws/src/exploration_msgs/            # built on BOTH machines (rover needs the message)
-  msg/ViewpointGoal.msg
-  msg/ExplorationStatus.msg
-ros2_ws/src/robot_slam/...               # + goal relay node, + glim↔map tree bridge node (onboard)
+ros2_ws/src/exploration_msgs/            # NOT BUILT YET: ViewpointGoal, ExplorationStatus (§4.2)
+ros2_ws/src/robot_slam/...               # NOT BUILT YET: goal relay, glim<->map tree bridge (onboard)
 
 ros2_ws_offboard/
-  src/gs_explore/                        # ament_python package, also pip-installable for NRP
+  src/gs_explore/                        # ament_python package, also pip-installable (NRP image)
     gs_explore/
-      core/                              # pure Python + PyTorch + gsplat; NO rclpy imports
-        config.py                        # schema dataclasses, YAML load, ${ENV} expansion, validation, hash
-        frames.py                        # Frame(stamp_ns, rgb, depth_m, K, T_world_cam)
-        keyframes.py                     # the ONE keyframe-selection rule (both modes, all arms)
-        gaussians.py                     # GaussianModel: parameter tensors, init from RGB-D, save/load .ply
-        trainer.py                       # Trainer.step(n): the ONE training loop (losses, gsplat strategy)
-        uncertainty.py                   # per-Gaussian information state + view MI score
-        viewpoints.py                    # candidate generation in 2D free space, scoring, selection
-        metrics.py                       # PSNR / SSIM / LPIPS, coverage
+      core/                              # no ROS, no networking
+        config.py                        # strict schema, ${ENV} expansion, validation, sha256
+        geometry.py                      # poses, quaternions, SLERP interpolation, TUM I/O, back-projection
+        runpkg.py                        # run-package reader/writer (the export -> retrain interface)
+        keyframes.py                     # the ONE keyframe rule (both modes, all arms)
+        occupancy.py                     # 2D grid from depth (or /map), inflation, path distances
+        gaussians.py                     # parameters, RGB-D init, appending, 3DGS-format PLY
+        render.py                        # the injectable render function (gsplat by default)
+        trainer.py                       # Trainer.step(n): the ONE training loop; checkpoints
+        uncertainty.py                   # GauSS-MI reliability update + view information (§4.6)
+        viewpoints.py                    # candidates on the grid, camera poses, scores
+        metrics.py                       # PSNR / SSIM / LPIPS, observed coverage, completeness
         determinism.py                   # seeding + deterministic flags
       online/
-        mapper_node.py                   # rclpy node: ingest, cycle, publish ViewpointGoal
+        session.py                       # PlanningSession: one stop-and-go cycle per call
+        transport.py                     # Transport interface; ReplayTransport (recorded runs)
       offline/
-        export.py                        # sensor bag + GLIM dump -> run package   (lab machine, needs ROS)
-        align.py                         # ICP: run map -> held-out session map      (lab machine)
-        retrain.py                       # run package -> model + metrics            (NRP, no ROS)
-      cli.py                             # `gs-explore export|align|retrain|report`
-    config/
-      online.yaml
-      offline.yaml
-  docker/Dockerfile.retrain              # CUDA + PyTorch + gsplat + gs_explore[offline]; no ROS
-  deploy/nrp/retrain-job.yaml            # Kubernetes Job template
+        bagio.py                         # ROS-free bag reading (rosbags): /tf_static, images, LiDAR
+        export.py                        # sensor bag + GLIM dump -> run package   (no GPU, no torch)
+        align.py                         # point-to-plane ICP to the held-out map    (no GPU, no torch)
+        retrain.py                       # run package -> model + metrics            (NRP)
+      cli.py                             # python -m gs_explore export|align|retrain|replay
+    config/{online,offline}.yaml
+    test/                                # CPU tests: synthetic room + synthetic rover bag
+  docker/Dockerfile.retrain              # PyTorch + gsplat (compiled) + gs_explore[offline]; no ROS
+  deploy/nrp/                            # Job template, nrp.env settings (scripts/nrp_retrain.sh)
 ```
 
 **Rule:** `core/` is the only place the model, the losses and the keyframe rule live. Both modes call `Trainer.step(n)`; only the YAML differs. Nothing in `core/` knows which arm produced the data.
 
-## 4. Online mode (lab machine, closed loop)
+## 4. Online mode (closed loop)
 
 ### 4.1 Data flow
 
 ```
-ROVER (Jetson)                                      LAB MACHINE (2× RTX 4090)
+ROVER (Jetson)                                      MAPPER (placement open, §4.6)
 oakd_publisher ─┐
-GLIM ───────────┼─> keyframe_bridge ──/keyframe/{color,depth,pose,camera_info}──> mapper_node
+GLIM ───────────┼─> keyframe_bridge ──/keyframe/{color,depth,pose,camera_info}──> PlanningSession
                 │      (GLIM 6-DoF pose)              best-effort, Wi-Fi            │ GPU0: Trainer.step
 slam_toolbox ───┼───────────────────────────/map (occupancy grid)─────────────────> │ GPU1: uncertainty + scoring
                 │                                                                    │
@@ -130,20 +132,40 @@ The online map and the candidate poses live in GLIM's frame, but Nav2 navigates 
 
 ### 4.4 Planning cycle (stop-and-go, ~30–90 s)
 
-1. The rover reaches its goal (`ARRIVED`) and holds still.
-2. `mapper_node` takes every keyframe received since the last cycle and adds new Gaussians, initialized from each keyframe's depth (`core/gaussians.py`).
-3. `Trainer.step(train.iters_per_cycle)` runs on GPU0. A wall-clock guard (`train.cycle_time_limit_s`) cuts the cycle short if it runs over and logs that it did.
-4. GPU1 copies the Gaussian tensors and updates the per-Gaussian information state.
-5. **Candidate generation:** sample poses in known-free cells of `/map`, inflated by the robot footprint, at `planner.candidate_spacing_m`, with `planner.headings` yaw values each. Drop candidates closer than `planner.min_goal_separation_m` to recently visited goals. The OAK-D's height and pitch are fixed, so candidates are planar.
-6. **Scoring:** render each candidate at `planner.render_downscale` resolution and compute the GauSS-MI-style score. Optionally divide by an estimated path cost (`planner.distance_weight`).
-7. Publish the best candidate as a `ViewpointGoal`. Log everything (§5.2).
-8. **Termination:** stop at `mission.time_budget_s`, or after `mission.low_score_cycles` cycles in a row below `mission.min_score`.
+Implemented as `online/session.py` (`PlanningSession.run_cycle`):
 
-The frontier arm runs the same `mapper_node` with `planner.publish_goals: false`. It still trains and scores, so the decision bag shows what the uncertainty planner would have chosen. Goals come from `frontier_explorer` as today.
+1. The rover reaches its goal (`ARRIVED`) and holds still; the transport hands over every keyframe since the last cycle and the robot pose.
+2. Frames that pass the shared keyframe rule seed new Gaussians from their depth (`core/gaussians.py`), capped at `model.max_gaussians`, and their depth is folded into the 2D grid.
+3. `Trainer.step(train.iters_per_cycle)`. A wall-clock guard (`train.cycle_time_limit_s`) cuts the cycle short if it runs over and logs that it did.
+4. Each new keyframe updates the per-Gaussian reliability (§4.6).
+5. **Termination:** stop when the smoothed share of reliable Gaussians passes `uncertainty.done_fraction` (GauSS-MI's criterion), at `mission.time_budget_s`, or at `mission.max_cycles`.
+6. **Candidates:** traversable cells of the grid (known free, farther than `planner.footprint_inflation_m` from obstacles, reachable by an 8-connected path) on a `planner.candidate_spacing_m` lattice, `planner.headings` yaws each. Candidates within `planner.min_goal_separation_m` of the robot or of earlier goals are dropped; at most `planner.max_candidates` are kept (seeded sample). The OAK-D's height and tilt are fixed, so candidates are planar: camera pose = planar base pose · `T_base_cam`.
+7. **Score:** `info_weight · I − distance_weight · path_length`, where `I` is the per-pixel mean GauSS-MI information rendered at 1/`uncertainty.render_downscale` resolution, in batches of `planner.score_batch`.
+8. Return a `Decision` (goal, score, runner-up, every candidate with its info and score, timings); the transport delivers and logs it.
+
+The frontier arm runs the same session with `planner.publish_goals: false`: it still trains and scores, so the log shows what the uncertainty planner would have chosen. Goals come from `frontier_explorer` as today. (Not wired up yet: it needs the live transport.)
 
 ### 4.5 GPU use
 
 GPU0 trains, GPU1 renders candidates. Device indices come from the config (`devices.train`, `devices.score`). A single-GPU machine works by setting both to `cuda:0`.
+
+### 4.6 Transport, and the GauSS-MI implementation
+
+**Transport.** The session never touches ROS or the network. A `Transport` (`online/transport.py`) blocks until the robot is ready, delivers `CycleInput` (new frames, robot pose, mission clock) and takes the `Decision`. `ReplayTransport` replays a recorded run package open-loop (`python -m gs_explore replay`): it answers "which goal would the planner pick at this point of a real run". The live rover↔NRP transport is the last piece to build, once NRP confirms what is allowed.
+
+**GauSS-MI** (Xie et al., RSS 2025), reimplemented from the paper on gsplat; no code from the GPL-3.0 reference implementation is used. Values the paper leaves open follow the authors' released config (`uncertainty:` in `online.yaml`):
+
+- Loss image `L = 0.95 · mean_rgb|C − Ĉ| + 0.05 · |D − D̂|` (L1), floored at `min_loss` after scaling by `λ_L = 1.7`; log-odds and updates clipped to ±10; `λ_T = 10` (the paper's table says 7).
+- Four directional reliability channels (+x, +y, −x, −y in the world frame), weighted by the camera-to-Gaussian direction, as in the authors' code.
+- Both operations use stock gsplat rendering. **Information:** render each Gaussian's `−log P` as a one-channel color; each pixel then holds Σᵢ wᵢⱼ fᵢ exactly. **Update:** render a zero-valued differentiable per-Gaussian channel and back-propagate the per-pixel log-loss; the gradient each Gaussian receives is exactly Σⱼ wᵢⱼ L′ⱼ.
+- Reliability is stored as a frozen entry in the parameter dict, so gsplat's densification (split, duplicate, relocate) carries it along with the Gaussians.
+
+Deviations from the reference code, deliberate:
+- No `T > 0.8` gate: every Gaussian is weighted by its blending weight αT (the paper's Eq. 10). "Touched" is the summed blending weight (`touch_min_weight`), not a hit count.
+- No luminance sensor model `P(z|M)` (Eq. 18): the paper doesn't specify it and the released code doesn't implement it.
+- Score `w_I · I − w_J · path_length` (the paper's Eq. 23, with path length as motion cost) instead of the code's previous-viewpoint penalty; repeats are prevented by `min_goal_separation_m`.
+
+Still to do: compare our candidate ranking against the reference code on its example data (§9, step 4).
 
 ## 5. Logging
 
@@ -165,7 +187,7 @@ This is the **only input** to the offline retrain, so a Wi-Fi drop can't change 
 
 **Clock:** the Livox driver stamps packets with the host clock on arrival when PTP isn't set up ([`pub_handler.cpp`](../ros2_ws/src/livox_ros_driver2/src/comm/pub_handler.cpp)). The OAK-D stamps are host-synced capture times. LiDAR poses and images therefore share one clock, with a few ms of LiDAR network latency.
 
-### 5.2 Decision bag, recorded on the lab machine
+### 5.2 Decision log, written by the mapper
 
 `/keyframe/*` (what actually arrived), `/exploration/*`, and `/gs_explore/cycle` (per cycle: keyframe count, Gaussian count, iterations run, train and score time, all candidate poses and scores). Every `online.snapshot_every_cycles` cycles, the mapper also writes a map snapshot `.ply` beside the bag.
 
@@ -176,38 +198,44 @@ Latency (capture stamp → arrival → goal publish) is computed from this bag, 
 ### 6.1 Pipeline
 
 ```
-sensor bag ──[export, lab machine, ROS]──> run package ──[align, lab machine]──> + alignment.yaml
+bag + GLIM dump ──[export, any machine, no ROS]──> run package ──[align]──> + alignment.yaml
                                                │
                                                └──(copy to NRP storage)──> [retrain Job × seeds, NRP] ──> results
 ```
 
-**export** (`gs-explore export --bag <bag> --glim-config <dir> --out <runs_root>`) runs once per bag:
+**GLIM first.** Run `glim_rosbag` on the bag with the pinned **offline GLIM config** (stock quality values, see [glim.md](glim.md) §4), in the Jetson's container. Its dump holds `traj_lidar.txt`.
 
-1. Run `glim_rosbag` with the pinned **offline GLIM config** (stock quality values, see [glim.md](glim.md) §4). Save `traj_lidar.txt` and export the map `.ply`.
-2. For each color/depth pair in the bag, interpolate `T_glimmap_lidar` at the image stamp (linear translation, SLERP rotation), then compose with `T_lidar_cam`. Drop frames more than `export.max_pose_gap_s` from a trajectory sample, and frames outside the exploration window (mission `start` → `end`).
-3. Write the run package. Images stay lossless: color as PNG unless the bag already holds JPEG (then copy the bytes as-is), depth as 16-bit PNG in mm.
+**export** (`python -m gs_explore export --config offline.yaml --bag <bag> --glim-dump <dump> --runs-root <dir> --run-id <id> --arm <arm> --session <id>`) runs once per bag, needs no ROS, GPU or PyTorch (`offline/export.py`):
+
+1. Read `/tf_static` for `T_lidar_cam` and `T_base_cam`, and `camera_info` for the intrinsics. A bag with non-zero distortion, mismatched image sizes or no `/tf_static` is refused with the reason.
+2. For each color/depth pair (identical capture stamps), interpolate GLIM's `T_world_lidar` at the stamp (linear translation, SLERP rotation) and compose with `T_lidar_cam`. Drop frames more than `export.max_pose_gap_s` from a trajectory sample, and frames outside the exploration window (`start` → `end` on `/mission/control`; the whole bag if absent).
+3. Build `map.ply` from every `export.map_every_n_scans`-th LiDAR scan, posed by GLIM, voxel-downsampled (not deskewed; the smear at rover speed is well under the 5 cm voxels).
+4. Write the run package. Images stay lossless: color as PNG (`export.rgb_format`), depth as 16-bit PNG in mm.
 
 **Run package (the bag → Job interface):**
 
 ```
 <runs_root>/<run_id>/
-  manifest.yaml        # schema_version, run_id, arm (frontier|nbv|heldout), session_id,
-                       # bag sha256, GLIM version + config hash, exporter git sha,
-                       # exploration_start_ns, exploration_end_ns, frame count
-  intrinsics.yaml      # width, height, K, distortion: none
+  manifest.yaml        # schema_version, run_id, arm (frontier|nbv|frontier3d|heldout|teleop),
+                       # session_id, exploration window, depth_scale, bag sha256, GLIM dump and
+                       # config hashes, exporter version + git sha, export config sha256, counts
+  intrinsics.yaml      # width, height, fx, fy, cx, cy (pinhole; images are undistorted)
+  extrinsics.yaml      # T_base_cam, T_lidar_cam (from the bag's /tf_static)
   frames.csv           # idx, stamp_ns, rgb, depth, tx ty tz qx qy qz qw (T_world_cam, GLIM frame)
-  rgb/000000.png ...
-  depth/000000.png ...
-  trajectory.txt       # GLIM traj_lidar (TUM) → path length
-  map.ply              # GLIM map → alignment, coverage reference
-  alignment.yaml       # written by `align`: T_heldout_run, ICP fitness, RMSE
+  rgb/000000.png ...   # BGR on disk, as the camera produced it
+  depth/000000.png ... # uint16 millimeters
+  trajectory.txt       # GLIM lidar trajectory inside the window (TUM) → path length
+  map.ply              # GLIM-posed LiDAR map → alignment, coverage reference
+  alignment.yaml       # written by `align`: reference_run_id, T_ref_run, fitness, rmse_m
 ```
+
+Export writes everything into `<run_id>.tmp/` and renames it at the end, so a crashed export never looks complete.
 
 The run package holds every frame. **Keyframe selection runs inside the retrain** with the config's rule, so all arms get identical selection.
 
-**align** (`gs-explore align --run <run> --reference <heldout_run>`): point-to-plane ICP of `map.ply` against the held-out session's map. The initial guess is identity, since every run uses the same start pose by rule 3. The step fails loudly if fitness < `align.min_fitness` or RMSE > `align.max_rmse_m`.
+**align** (`python -m gs_explore align --config offline.yaml --run <run> --reference <heldout_run>`): point-to-plane ICP of `map.ply` against the held-out session's map. The initial guess is identity, since every run uses the same start pose by rule 3. The step fails loudly if fitness < `align.min_fitness` or RMSE > `align.max_rmse_m`.
 
-**retrain** (`gs-explore retrain --config offline.yaml --run <run> --heldout <heldout_run> --out <dir> (--seed <s> | --seed-from-env JOB_COMPLETION_INDEX)`):
+**retrain** (`python -m gs_explore retrain --config offline.yaml --run <run> --heldout <heldout_run> --out <dir> (--seed <s> | --seed-from-env JOB_COMPLETION_INDEX)`):
 
 1. Load and validate the config, then record its sha256. Seed everything (§6.3).
 2. Select keyframes (`keyframes.*`), initialize Gaussians from their depth, and run exactly `train.iters` iterations. No early stopping.
@@ -243,7 +271,7 @@ Template: [`ros2_ws_offboard/deploy/nrp/retrain-job.yaml`](../ros2_ws_offboard/d
 2. **Temporary pods only.** Every pod comes from a Job, does its work and exits. No interactive pods, no Deployments, no `kubectl exec` sessions into running work, no pod waiting for data or input.
 3. **One hour per pod at most.** The template sets pod-level `activeDeadlineSeconds: 3600`. Work that can't finish in an hour is split into stages that checkpoint to the PVC (for example `train` then `eval`), each a separate Job whose pod also stays under 1 h. Never raise the deadline.
 4. **Clean up.** `ttlSecondsAfterFinished` deletes finished Jobs and pods. Results live on the PVC, not in pods.
-5. **Debug locally, not on NRP.** Retrains are debugged on the lab machine with the same container image and CLI. NRP only runs finished, non-interactive jobs.
+5. **Debug locally, not on NRP.** Code is tested on CPU first (the package's test suite). GPU checks run as short, self-terminating test Jobs, never interactive pods. NRP only runs finished, non-interactive jobs.
 
 **How the template applies them:**
 
@@ -315,21 +343,22 @@ See the two files for every key and its default.
 2. **Offline first:** export a teleop bag and retrain it at a small budget. Check that the PSNR on its own training views rises and that renders look right.
 3. **Noise floor:** the same run, same seed, trained twice, then 3 seeds.
 4. **Uncertainty spike:** reimplement the GauSS-MI score on gsplat. Compare its candidate ranking against the GauSS-MI reference code on their example rosbag (rank correlation).
-5. **Online dry run:** teleop with the `mapper_node` publishing goals that aren't executed. Check cycle times and goal sanity.
+5. **Online dry run:** `python -m gs_explore replay` over a recorded run (goals logged, not executed), then the same with the live transport. Check cycle times and goal sanity.
 6. **Closed loop**, then benchmark sessions.
 
 ## 10. Open questions
 
-1. **NRP access.** Namespace name, storage (a CephFS PVC vs NRP's S3), and how run packages get from the lab machine to NRP.
-2. **Which A100 variant** to pin for the benchmark batch (`kubectl get nodes -L nvidia.com/gpu.product` lists them). It must be the same for every retrain.
-3. **Budgets.** The offline `train.iters` (draft: 30k, must fit 45 min on the pinned A100) and the online `iters_per_cycle`, both set after pilot runs.
-4. **Runs per arm and time budget.** Draft: 3 physical runs per arm per session, 10 min each, 3 training seeds per run.
-5. **Frontier baseline pacing.** It drives continuously while the NBV arm stops to plan, and both count toward exploration time. Keep the baseline as built (draft), or add matching pauses?
-6. **Arm B (3D frontier):** still pending advisor approval. If it goes ahead, it reuses all of this unchanged.
-7. **Candidate source.** Planar candidates from slam_toolbox's `/map` free space (draft) vs candidates from GLIM's 3D map.
-8. **IR dot projector** on or off for benchmark runs, decided by check §2.1-5.
+1. **Live mapper placement and transport** (§4.6): one streaming Job per run on an ordinary NRP GPU, or stop-and-go through S3. Waiting on NRP's admins.
+2. **NRP access.** Namespace name, storage (a CephFS PVC vs NRP's S3), and how run packages get from a laptop to NRP.
+3. **Which A100 variant** to pin for the benchmark batch (`kubectl get nodes -L nvidia.com/gpu.product` lists them). It must be the same for every retrain.
+4. **Budgets.** The offline `train.iters` (draft: 30k, must fit 45 min on the pinned A100) and the online `iters_per_cycle`, both set after pilot runs.
+5. **Runs per arm and time budget.** Draft: 3 physical runs per arm per session, 10 min each, 3 training seeds per run.
+6. **Frontier baseline pacing.** It drives continuously while the NBV arm stops to plan, and both count toward exploration time. Keep the baseline as built (draft), or add matching pauses?
+7. **Arm B (3D frontier):** still pending advisor approval. If it goes ahead, it reuses all of this unchanged.
+8. **Candidate source.** Planar candidates from slam_toolbox's `/map` free space (draft) vs candidates from GLIM's 3D map.
+9. **IR dot projector** on or off for benchmark runs, decided by check §2.1-5.
 
 **Resolved (2026-11-23):**
 - GLIM passed live indoor teleop mapping, so the online mapper uses GLIM poses from the start. No slam_toolbox fallback.
 - The `map → glim_map` TF bridge (§4.3) is approved.
-- Compute placement: online on the lab 4090s, offline retrains on NRP A100s, under the rules in §6.2.
+- Offline retrains on NRP A100s under the rules in §6.2. (The live mapper's placement reopened on 2026-11-23: there is no lab machine.)

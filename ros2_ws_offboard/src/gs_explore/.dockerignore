@@ -1,0 +1,6 @@
+# Build context for ros2_ws_offboard/docker/Dockerfile.retrain
+**/__pycache__/
+*.pyc
+*.egg-info/
+build/
+.pytest_cache/

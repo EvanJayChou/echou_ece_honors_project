@@ -9,6 +9,8 @@
 docs/
 maps/
 bags/
+runs/
+splats/
 *.pdf
 # Personal overrides and editor config: not needed in the image, and changing
 # them shouldn't invalidate the source layer.
