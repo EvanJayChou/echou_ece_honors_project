@@ -36,6 +36,21 @@ The onboard node: `python -m gs_explore.ros.explorer_node --config <onboard*.yam
 
 Exit codes: 0 success (or already done), 1 error, 2 invalid config or arguments, 3 wall-clock limit hit.
 
+## Live mapping while you drive (check the pipeline first)
+
+On the Jetson **host** (dev container running, rover-splat image built):
+
+```bash
+scripts/teleop_3dgs.sh [--joy] [--record]
+```
+
+It starts the live mapper (`live_mapper_node`, the planner's own mapper with `onboard.yaml`) in the rover-splat image, then LiDAR + GLIM, the OAK-D and `keyframe_bridge` with keyboard teleop in the dev container. No planner, no goals. Watch in RViz (fixed frame `glim_map`):
+- `/gs_explore/render` (Image): camera | splat render | GauSS-MI uncertainty (bright = not yet learned) at the newest keyframe
+- `/gs_explore/gaussians` (PointCloud2): Gaussian centers in their colors
+- `/gs_explore/status`: keyframes, Gaussians, loss, PSNR on the newest keyframe
+
+The splat is saved to `/tmp/rover/live_map_<time>/map_latest.ply` every minute and `map_final.ply` when you quit; the mapper log is `/tmp/rover/live_mapper.log`.
+
 ## Exploring with it (on the rover)
 
 In the dev container:

@@ -424,3 +424,47 @@ def test_selftest_accepts_the_onboard_config():
     res = run_selftest(cfg, 'cpu', iters=40, n_views=6, width=32, height=24,
                        render_fn=fake_render, psnr_floor=0.0, n_gaussians=300)
     assert res['iters'] == 40
+
+
+# ── live mapping (teleop_3dgs.sh) ──
+def test_live_mapper_trains_renders_and_saves(tmp_path):
+    from conftest import scene_frames
+    from gs_explore.online.live import LiveMapper
+    from gs_explore.online.transport import ObservedFrame
+
+    cfg = _online_cfg()
+    intr = small_intrinsics()
+    m = LiveMapper(cfg, render_fn=fake_render, generator=torch.Generator().manual_seed(0))
+    assert m.panel() == (None, None) and m.save(tmp_path / 'x.ply') is None
+    frames = [ObservedFrame(i + 1, rgb, depth, T, intr)
+              for i, (T, rgb, depth) in enumerate(scene_frames(6, intr))]
+    assert m.ingest(frames[:3]) == 3
+    step = m.trainer.step_count
+    m.refine(4)
+    assert m.trainer.step_count == step + 4
+    assert m.ingest(frames[3:]) == 3
+    panel, score = m.panel()
+    assert panel.shape == (intr.height, 3 * intr.width, 3) and panel.dtype == np.uint8
+    assert np.array_equal(panel[:, :intr.width], frames[-1].rgb) and np.isfinite(score)
+    xyz, rgb = m.cloud(max_points=10, min_opacity=0.0)
+    assert xyz.shape == (10, 3) and rgb.dtype == np.uint8
+    st = m.status()
+    assert st['keyframes'] == 6 and st['gaussians'] > 0 and st['loss'] is not None
+    assert m.save(tmp_path / 'm.ply').is_file()
+
+
+def test_information_image_matches_information():
+    from test_training import _small_model
+    from gs_explore.core.uncertainty import GaussMI
+
+    cfg = load_config(CONFIG_DIR / 'onboard.yaml').uncertainty
+    params = _small_model()
+    g = GaussMI(cfg, fake_render, 0)
+    intr = small_intrinsics()
+    T = torch.as_tensor(np.stack([planar_pose(0, 0, 1.0, a) @ np.array(
+        [[0, 0, 1, 0], [-1, 0, 0, 0], [0, -1, 0, 0], [0, 0, 0, 1.]]) for a in (0.0, 1.0)]),
+        dtype=torch.float32)
+    K = torch.as_tensor(intr.K(), dtype=torch.float32)
+    img = g.information_image(params, T, K, intr.width, intr.height)
+    assert img.shape == (2, intr.height, intr.width)
+    assert torch.allclose(img.mean(dim=(1, 2)), g.information(params, T, K, intr.width, intr.height))

@@ -36,6 +36,7 @@ setup(
         'console_scripts': [
             'gs-explore = gs_explore.cli:main',
             'explorer_node = gs_explore.ros.explorer_node:main',   # needs rclpy
+            'live_mapper_node = gs_explore.ros.live_mapper_node:main',
         ],
     },
 )

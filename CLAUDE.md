@@ -83,6 +83,7 @@ scripts/{teleop_slam,explore}.sh --offboard-slam  # opt-in: pair with scripts/of
 ros2 topic pub --once /mission/control std_msgs/msg/String "data: start"   # start exploring ("end" to stop)
 ros2 launch robot_slam glim.launch.py             # GLIM (GPU); use_gpu:=false for CPU fallback
 scripts/record.sh [--no-images]                   # MCAP bag into bags/ for offline GLIM/3DGS
+scripts/teleop_3dgs.sh [--joy] [--record]        # Jetson HOST: teleop + GLIM + live 3DGS map (/gs_explore/render, /gs_explore/gaussians); no planner
 scripts/nbv_explore.sh [--proxy] [--shadow]      # NBV exploration (arm C); --proxy = no-GPU planner in the dev container
 scripts/gs_mapper.sh [--shadow]                   # Jetson HOST: the GauSS-MI planner (rover-splat image), with nbv_explore.sh
 scripts/record.sh --benchmark --arm <frontier|nbv|nbv_proxy|heldout>   # benchmark bag (incl. /gs_explore/cycle)

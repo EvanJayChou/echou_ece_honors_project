@@ -125,6 +125,12 @@ class GaussMI:
     def information(self, params, T_world_cams: torch.Tensor, K: torch.Tensor,
                     width: int, height: int) -> torch.Tensor:
         """(C,) mean per-pixel information of candidate camera poses (C, 4, 4)."""
+        return self.information_image(params, T_world_cams, K, width, height).mean(dim=(1, 2))
+
+    @torch.no_grad()
+    def information_image(self, params, T_world_cams: torch.Tensor, K: torch.Tensor,
+                          width: int, height: int) -> torch.Tensor:
+        """(C, H, W) per-pixel information sum_i w_ij f_i (what `information` averages)."""
         a = {k: v.detach() for k, v in activated(params).items()}
         f = -torch.log(reliability(params))                               # (N, 4)
         coeff = directional_coeffs(a['means'], T_world_cams[:, :3, 3])    # (C, N, 4)
@@ -132,7 +138,7 @@ class GaussMI:
         viewmats = torch.linalg.inv(T_world_cams)
         Ks = K[None].expand(len(T_world_cams), 3, 3)
         out, _, _ = self._render(a, fc, viewmats, Ks, width, height, None, 'RGB')
-        return out[..., 0].mean(dim=(1, 2))
+        return out[..., 0]
 
     def done(self, params) -> Tuple[float, float, bool]:
         """(raw fraction, smoothed fraction, done?) of Gaussians with mean P > tau."""

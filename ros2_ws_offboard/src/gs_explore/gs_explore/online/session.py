@@ -44,6 +44,21 @@ class Keyframe:
         return self.intrinsics.K()
 
 
+def to_keyframes(frames, selector: KeyframeSelector, downscale: int) -> List[Keyframe]:
+    """The frames that pass the shared keyframe rule, at the working resolution."""
+    need_sharp = selector.needs_sharpness
+    out = []
+    for f in frames:
+        s = laplacian_variance(f.rgb) if need_sharp else None
+        if not selector.consider(f.T_world_cam, s):
+            continue
+        intr = f.intrinsics.scaled(downscale)
+        out.append(Keyframe(int(f.stamp_ns), resize_image(f.rgb, downscale),
+                            resize_image(f.depth_m, downscale, depth=True).astype(np.float32),
+                            intr, np.asarray(f.T_world_cam, dtype=np.float64)))
+    return out
+
+
 class ProxyBackend:
     method = 'proxy'
 
@@ -182,20 +197,10 @@ class PlanningSession:
         return decisions
 
     def _keyframes(self, inp: CycleInput) -> List[Keyframe]:
-        cfg = self.cfg
-        ds = cfg.camera.image_downscale
-        need_sharp = self.selector.needs_sharpness
-        out = []
-        for f in inp.frames:
-            s = laplacian_variance(f.rgb) if need_sharp else None
-            if not self.selector.consider(f.T_world_cam, s):
-                continue
-            intr = f.intrinsics.scaled(ds)
-            out.append(Keyframe(int(f.stamp_ns), resize_image(f.rgb, ds),
-                                resize_image(f.depth_m, ds, depth=True).astype(np.float32),
-                                intr, np.asarray(f.T_world_cam, dtype=np.float64)))
-            self.newest_stamp = max(self.newest_stamp, int(f.stamp_ns))
-            self.last_K, self.last_size = intr.K(), (intr.width, intr.height)
+        out = to_keyframes(inp.frames, self.selector, self.cfg.camera.image_downscale)
+        for k in out:
+            self.newest_stamp = max(self.newest_stamp, k.stamp_ns)
+            self.last_K, self.last_size = k.K, (k.intrinsics.width, k.intrinsics.height)
         return out
 
     def run_cycle(self, inp: CycleInput) -> Decision:
