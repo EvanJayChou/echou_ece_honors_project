@@ -9,6 +9,7 @@
   train       build a splat from one run, resumable          (GPU; e.g. on the Jetson)
   selftest    synthetic scene through gsplat + the trainer    (GPU; "does this device work?")
   replay      run the onboard planner open-loop over a run    (GPU for gaussmi; CPU for proxy)
+  view        browse a splat .ply in a web browser            (GPU renders; any browser views)
 
 The live onboard planner is a ROS 2 node: python -m gs_explore.ros.explorer_node.
 
@@ -153,6 +154,13 @@ def _cmd_selftest(a) -> int:
     return EXIT_OK if res['passed'] else EXIT_ERROR
 
 
+def _cmd_view(a) -> int:
+    from gs_explore.viewer import serve
+
+    serve(a.ply, a.host, a.port, a.device, a.max_res, a.watch)
+    return EXIT_OK
+
+
 def _cmd_replay(a) -> int:
     cfg = load_config(a.config, expect_mode='online')    # validate before importing torch
     from gs_explore.core.runpkg import RunPackage
@@ -270,6 +278,15 @@ def build_parser() -> argparse.ArgumentParser:
     rp.add_argument('--run', required=True)
     rp.add_argument('--out', required=True)
     rp.set_defaults(func=_cmd_replay)
+
+    v = sub.add_parser('view', help='browse a splat .ply in a web browser (rendered with gsplat here)')
+    v.add_argument('ply', help='.ply, or a directory with map_final.ply / point_cloud.ply / map_latest.ply')
+    v.add_argument('--port', type=int, default=8080)
+    v.add_argument('--host', default='0.0.0.0', help='0.0.0.0 = reachable from other machines too')
+    v.add_argument('--device', default='cuda:0')
+    v.add_argument('--max-res', type=int, default=960, help='longer image side, pixels')
+    v.add_argument('--watch', action='store_true', help='reload when the file changes (map_latest.ply)')
+    v.set_defaults(func=_cmd_view)
     return p
 
 

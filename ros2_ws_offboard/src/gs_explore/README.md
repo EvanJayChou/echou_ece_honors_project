@@ -16,7 +16,8 @@ Design: [docs/3dgs_design.md](../../../docs/3dgs_design.md).
 | `gs_explore/ros/` | `explorer_node` (the onboard ROS 2 node) and its ROS-free helpers | rclpy, tf2_ros, nav2_msgs |
 | `gs_explore/offline/` | `export`, `align`, `retrain`, `proxy_eval`, the S3/directory store and the three NRP stages, `train_splat` | export/align/prep: no PyTorch, no GPU |
 | `config/` | `onboard.yaml`, `onboard_proxy.yaml`, `offline.yaml` (the benchmark), `jetson.yaml` (a splat on the Jetson); loading is strict (unknown keys are errors) | |
-| `test/` | 63 tests on a synthetic room and a synthetic rover bag | CPU only |
+| `gs_explore/viewer.py` | `view`: browse a splat in a web browser, rendered with gsplat on this machine | PyTorch + gsplat + viser |
+| `test/` | 70 tests on a synthetic room and a synthetic rover bag | CPU only |
 
 Commands (`gs-explore` after `pip install`, or `python -m gs_explore` anywhere):
 
@@ -30,6 +31,7 @@ push        upload a bag / GLIM dump / run package to the store (S3)
 train       build a splat from one run, resumable          (GPU; e.g. on the Jetson)
 selftest    synthetic scene through gsplat + the trainer    (GPU; "does this device work?")
 replay      run the onboard planner open-loop over a run    (GPU for gaussmi; CPU for proxy)
+view        browse a splat .ply in a web browser            (GPU renders; any browser views)
 ```
 
 The onboard node: `python -m gs_explore.ros.explorer_node --config <onboard*.yaml> [--out DIR] [--auto-start] [--shadow]` (or `ros2 run gs_explore explorer_node ...` after `scripts/build.sh offboard`).
@@ -50,6 +52,18 @@ It starts the live mapper (`live_mapper_node`, the planner's own mapper with `on
 - `/gs_explore/status`: keyframes, Gaussians, loss, PSNR on the newest keyframe
 
 The splat is saved to `/tmp/rover/live_map_<time>/map_latest.ply` every minute and `map_final.ply` when you quit; the mapper log is `/tmp/rover/live_mapper.log`.
+
+## Looking at a splat
+
+On the Jetson **host**:
+
+```bash
+scripts/view_splat.sh --latest                    # newest /tmp/rover/live_map_* (map_final.ply, else map_latest.ply)
+scripts/view_splat.sh /tmp/rover/live_map_<time>  # or any .ply / splats/<run>/ inside the checkout
+scripts/view_splat.sh --latest --watch            # during a live run: reloads map_latest.ply as it's rewritten
+```
+
+Then open `http://localhost:8080` on the Jetson, or `http://<jetson-ip>:8080` from a laptop. gsplat renders every frame on the Jetson's GPU (the same renderer the mapper trains with); the browser only shows the images, so it needs no GPU and no internet. Drag to orbit, scroll to zoom, right-drag to pan. The panel switches RGB / depth (near blue, far red) / opacity (white where the map has coverage), sets the resolution, and hides faint Gaussians ("Min opacity", for floaters). Elsewhere: `pip install -e ".[view]"` and `python -m gs_explore view <ply>` on any CUDA machine. The `.ply` files are in the standard 3DGS layout, so other splat viewers open them too.
 
 ## Exploring with it (on the rover)
 
@@ -128,6 +142,7 @@ The tests never call gsplat: it needs CUDA, even on its PyTorch reference path. 
 | NRP stages through a local store (prep, retrain, proxy-eval, idempotency); S3 store against a fake client | Tested here (CPU) |
 | Job manifests and rule checks (`nrp_batch.sh --dry-run`, rejected bad manifests) | Checked here |
 | `explorer_node` keyframe pairing, image decoding, stop-and-go gate | Tested here (ROS-free parts) |
+| Viewer: loading, camera math, render modes; a headless browser connecting, orbiting and getting frames | Tested here with the stand-in renderer (one-off browser check, not in `test/`) |
 | **`explorer_node` under ROS 2 Jazzy, Nav2 goals, TF** | **Not run yet** (needs the rover) |
 | **Real gsplat rendering, densification, LPIPS, image quality, speed and memory on the Jetson** | **Not run yet: needs a CUDA GPU** |
 | `Dockerfile.splat` (gsplat 1.5.3 + CUDA 13.2 + ROS on NGC), `Dockerfile.retrain` builds; real S3 | Not built / not run yet |

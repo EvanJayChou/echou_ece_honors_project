@@ -13,6 +13,7 @@
 #   /gs_explore/status     ros2 topic echo /gs_explore/status --field data   (keyframes, Gaussians, loss, PSNR)
 # The splat is saved to /tmp/rover/live_map_<time>/map_latest.ply every minute and
 # map_final.ply when you quit (q in teleop, or Ctrl+C).
+# Look around it afterwards: scripts/view_splat.sh --latest (or --watch while driving).
 #
 # Usage:
 #   scripts/teleop_3dgs.sh [--joy] [--record] [--config FILE]
@@ -36,7 +37,7 @@ while [ $# -gt 0 ]; do
         --joy)     TELEOP_ARGS+=(--joy); shift ;;
         --record)  TELEOP_ARGS+=(--record); shift ;;
         --config)  MAPPER_ARGS+=(--config "${2:-}"); shift 2 ;;
-        -h|--help) sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *)         err "Unknown flag: $1"; exit 1 ;;
     esac
 done

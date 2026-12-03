@@ -58,5 +58,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
  && rm -rf /var/lib/apt/lists/* \
  && bash -c "source /opt/ros/${ROS_DISTRO}/setup.bash && python -c 'import rclpy, tf2_ros, nav2_msgs.action, torch'"
 
+# Browser splat viewer (scripts/view_splat.sh). Its own layer, last, so adding it to an
+# existing image doesn't redo the gsplat compile.
+RUN pip install "viser==1.1.1" && python -c "import viser"
+
 LABEL rover.splat.versions="base=${BASE_IMAGE} gsplat=${GSPLAT_VERSION} arch=8.7 ros=${ROS_DISTRO}"
 WORKDIR /work

@@ -25,6 +25,8 @@ setup(
         's3': ['boto3'],
         # GPU training/rendering; the NRP image compiles gsplat itself instead
         'train': ['torch>=2.1', 'gsplat==1.5.3'],
+        # gs-explore view (browser splat viewer)
+        'view': ['viser==1.1.1'],
         'test': ['pytest'],
     },
     zip_safe=False,
