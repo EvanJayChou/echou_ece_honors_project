@@ -21,6 +21,7 @@ from typing import List, Optional
 import numpy as np
 
 from gs_explore.core.config import Config
+from gs_explore.core.geometry import drop_depth_edges
 from gs_explore.core.keyframes import KeyframeSelector, laplacian_variance
 from gs_explore.core.occupancy import OccupancyGrid, integrate_depth
 from gs_explore.core.proxy import ViewCountProxy
@@ -44,8 +45,10 @@ class Keyframe:
         return self.intrinsics.K()
 
 
-def to_keyframes(frames, selector: KeyframeSelector, downscale: int) -> List[Keyframe]:
-    """The frames that pass the shared keyframe rule, at the working resolution."""
+def to_keyframes(frames, selector: KeyframeSelector, downscale: int,
+                 depth_edge_rel: Optional[float] = None) -> List[Keyframe]:
+    """The frames that pass the shared keyframe rule, at the working resolution (depth
+    edges dropped when camera.depth_edge_rel is set, for every consumer alike)."""
     need_sharp = selector.needs_sharpness
     out = []
     for f in frames:
@@ -53,8 +56,10 @@ def to_keyframes(frames, selector: KeyframeSelector, downscale: int) -> List[Key
         if not selector.consider(f.T_world_cam, s):
             continue
         intr = f.intrinsics.scaled(downscale)
-        out.append(Keyframe(int(f.stamp_ns), resize_image(f.rgb, downscale),
-                            resize_image(f.depth_m, downscale, depth=True).astype(np.float32),
+        depth = resize_image(f.depth_m, downscale, depth=True).astype(np.float32)
+        if depth_edge_rel is not None:
+            depth = drop_depth_edges(depth, depth_edge_rel)
+        out.append(Keyframe(int(f.stamp_ns), resize_image(f.rgb, downscale), depth,
                             intr, np.asarray(f.T_world_cam, dtype=np.float64)))
     return out
 
@@ -197,7 +202,8 @@ class PlanningSession:
         return decisions
 
     def _keyframes(self, inp: CycleInput) -> List[Keyframe]:
-        out = to_keyframes(inp.frames, self.selector, self.cfg.camera.image_downscale)
+        c = self.cfg.camera
+        out = to_keyframes(inp.frames, self.selector, c.image_downscale, c.depth_edge_rel)
         for k in out:
             self.newest_stamp = max(self.newest_stamp, k.stamp_ns)
             self.last_K, self.last_size = k.K, (k.intrinsics.width, k.intrinsics.height)

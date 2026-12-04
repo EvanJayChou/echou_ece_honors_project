@@ -48,7 +48,8 @@ class LiveMapper:
     def ingest(self, frames) -> int:
         """Returns how many of the frames became keyframes."""
         self.frames_seen += len(frames)
-        kfs = to_keyframes(frames, self.selector, self.cfg.camera.image_downscale)
+        c = self.cfg.camera
+        kfs = to_keyframes(frames, self.selector, c.image_downscale, c.depth_edge_rel)
         if not kfs:
             return 0
         t = time.monotonic()
@@ -118,6 +119,7 @@ class LiveMapper:
             'step': self.trainer.step_count,
             'loss': None if tr.get('loss') is None or not math.isfinite(tr['loss']) else round(tr['loss'], 5),
             'hit_time_limit': bool(tr.get('hit_time_limit', False)),
+            **self.trainer.seed_stats,   # seeded / masked_out / pruned / dropped_at_cap (> 0: cap too small)
             'train_s_total': round(self.train_seconds, 1),
             'uptime_s': round(time.monotonic() - self.t_start, 1),
         }
@@ -131,5 +133,20 @@ class LiveMapper:
         tmp = path.with_name(path.name + '.tmp')
         save_ply(self.trainer.params, tmp)
         tmp.replace(path)
+        write_cameras(self.trainer.views, path.parent / 'cameras.json')
         return path
+
+
+def write_cameras(views, path: Path) -> None:
+    """Keyframe cameras next to a splat, for the viewer's "go to keyframe" (OpenCV
+    camera-to-world, pinhole K at the training resolution)."""
+    import json
+
+    cams = [{'stamp_ns': int(v.stamp_ns), 'width': int(v.width), 'height': int(v.height),
+             'K': np.asarray(v.K_np).tolist(), 'T_world_cam': np.asarray(v.T_np).tolist()}
+            for v in views]
+    path = Path(path)
+    tmp = path.with_name(path.name + '.tmp')
+    tmp.write_text(json.dumps(cams))
+    tmp.replace(path)
 

@@ -194,6 +194,22 @@ def backproject_depth(depth_m: np.ndarray, K: np.ndarray, T_world_cam: np.ndarra
     return pts, v, u, z
 
 
+def drop_depth_edges(depth_m: np.ndarray, rel: float) -> np.ndarray:
+    """Copy of depth with pixels at depth discontinuities set to 0 (invalid): where the
+    3x3 neighborhood's valid depths span more than rel x the pixel's depth. Stereo depth
+    puts "flying pixels" there, between a foreground edge and the background."""
+    d = np.asarray(depth_m, dtype=np.float32)
+    valid = d > 0
+    pad_hi = np.pad(np.where(valid, d, -np.inf), 1, mode='edge')
+    pad_lo = np.pad(np.where(valid, d, np.inf), 1, mode='edge')
+    win_hi = np.lib.stride_tricks.sliding_window_view(pad_hi, (3, 3)).max(axis=(2, 3))
+    win_lo = np.lib.stride_tricks.sliding_window_view(pad_lo, (3, 3)).min(axis=(2, 3))
+    edge = valid & ((win_hi - win_lo) > rel * d)
+    out = d.copy()
+    out[edge] = 0.0
+    return out
+
+
 def path_length(t: np.ndarray) -> float:
     """Summed translation along an (N, 3) trajectory."""
     if len(t) < 2:

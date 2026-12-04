@@ -9,6 +9,11 @@ the Jetson's own screen or any laptop on the same network.
 Modes: RGB, depth (near blue, far red) and opacity (white = solid, black = empty; shows
 where the map has coverage). "Min opacity" hides faint Gaussians (floaters). --watch
 reloads the file when it changes, e.g. map_latest.ply during a live run.
+
+"Go to keyframe" (when cameras.json sits next to the .ply, as the live mapper and
+`train` write it) puts the view exactly where the rover's camera was. A splat is only
+expected to look right near the views it was trained on; far from them (e.g. from
+outside the room) any splat breaks up, so judge quality from the keyframes first.
 """
 
 from __future__ import annotations
@@ -49,6 +54,38 @@ def quat_wxyz_to_matrix(q) -> np.ndarray:
                      [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]])
 
 
+def matrix_to_quat_wxyz(R) -> np.ndarray:
+    R = np.asarray(R, dtype=np.float64)
+    t = np.trace(R)
+    if t > 0:
+        s = 2 * math.sqrt(t + 1)
+        q = [0.25 * s, (R[2, 1] - R[1, 2]) / s, (R[0, 2] - R[2, 0]) / s, (R[1, 0] - R[0, 1]) / s]
+    else:
+        i = int(np.argmax(np.diag(R)))
+        j, k = (i + 1) % 3, (i + 2) % 3
+        s = 2 * math.sqrt(max(1 + R[i, i] - R[j, j] - R[k, k], 1e-12))
+        q = [0.0] * 4
+        q[0] = (R[k, j] - R[j, k]) / s
+        q[1 + i] = 0.25 * s
+        q[1 + j] = (R[j, i] + R[i, j]) / s
+        q[1 + k] = (R[k, i] + R[i, k]) / s
+    q = np.asarray(q)
+    return q / np.linalg.norm(q)
+
+
+def load_cameras(ply: Path) -> list:
+    """Keyframe cameras from cameras.json next to the .ply ([] if absent or unreadable)."""
+    import json
+
+    f = Path(ply).parent / 'cameras.json'
+    try:
+        cams = json.loads(f.read_text())
+        return [{'T': np.asarray(c['T_world_cam'], dtype=np.float64),
+                 'fov_y': 2 * math.atan(0.5 * c['height'] / c['K'][1][1])} for c in cams]
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        return []
+
+
 def pinhole_K(fov_y: float, width: int, height: int) -> np.ndarray:
     f = 0.5 * height / math.tan(0.5 * fov_y)
     return np.array([[f, 0.0, width / 2], [0.0, f, height / 2], [0.0, 0.0, 1.0]])
@@ -84,8 +121,9 @@ class SplatView:
         with self.torch.no_grad():
             a = {k: v.detach() for k, v in activated(load_ply(ply, self.device)).items()}
         deg = int(round(math.sqrt(a['colors'].shape[1]))) - 1
+        cams = load_cameras(ply)
         with self.lock:
-            self.a, self.sh_degree, self.ply, self.mtime = a, deg, ply, mtime
+            self.a, self.sh_degree, self.ply, self.mtime, self.cameras = a, deg, ply, mtime, cams
         log.info('loaded %s: %d Gaussians, SH degree %d', ply, self.num_gaussians, deg)
 
     def changed_on_disk(self) -> bool:
@@ -159,6 +197,10 @@ def serve(ply, host: str = '0.0.0.0', port: int = 8080, device: str = 'cuda:0',
                                     initial_value=max_side)
     gui_opa = server.gui.add_slider('Min opacity', min=0.0, max=0.95, step=0.05, initial_value=0.0)
     gui_reset = server.gui.add_button('Reset view')
+    n_cams = max(len(view.cameras), 1)
+    gui_kf = server.gui.add_slider('Keyframe', min=0, max=n_cams - 1, step=1, initial_value=n_cams - 1,
+                                   disabled=not view.cameras)
+    gui_go = server.gui.add_button('Go to keyframe', disabled=not view.cameras)
     gui_info = server.gui.add_markdown('')
 
     clients = {}           # client_id -> {'client', 'moved_at', 'dirty', 'full'}
@@ -202,6 +244,32 @@ def serve(ply, host: str = '0.0.0.0', port: int = 8080, device: str = 'cuda:0',
         if event.client is not None:
             home(event.client)
 
+    def go_to_keyframe(client) -> None:
+        cams = view.cameras
+        if not cams:
+            return
+        c = cams[min(int(gui_kf.value), len(cams) - 1)]
+        with client.atomic():
+            client.camera.fov = c['fov_y']
+            client.camera.wxyz = matrix_to_quat_wxyz(c['T'][:3, :3])
+            client.camera.position = c['T'][:3, 3]
+
+    @gui_go.on_click
+    def _(event):
+        if event.client is not None:
+            go_to_keyframe(event.client)
+
+    @gui_kf.on_update
+    def _(event):
+        if event.client is not None:
+            go_to_keyframe(event.client)
+
+    def refresh_keyframe_gui() -> None:
+        n = len(view.cameras)
+        gui_kf.disabled = gui_go.disabled = n == 0
+        if n:
+            gui_kf.max = n - 1
+
     last_ms, last_size, last_info, last_check = 0.0, (0, 0), 0.0, 0.0
     log.info('viewer at http://%s:%d  (Ctrl+C to quit)', 'localhost' if host == '0.0.0.0' else host, port)
     stop = stop or threading.Event()
@@ -213,10 +281,12 @@ def serve(ply, host: str = '0.0.0.0', port: int = 8080, device: str = 'cuda:0',
                 if view.changed_on_disk():
                     time.sleep(0.5)                 # let the writer finish (it renames into place)
                     view.load(view.ply)
+                    refresh_keyframe_gui()
                     mark_all()
             if now - last_info > 1.0:
                 last_info = now
-                gui_info.content = (f'**{view.num_gaussians:,} Gaussians**, SH degree {view.sh_degree}  \n'
+                gui_info.content = (f'**{view.num_gaussians:,} Gaussians**, SH degree {view.sh_degree}, '
+                                    f'{len(view.cameras)} keyframes  \n'
                                     f'`{view.ply.name}`  \nlast frame {last_size[0]}x{last_size[1]} '
                                     f'in {last_ms:.0f} ms' + ('  \nwatching for changes' if watch else ''))
             with lock:

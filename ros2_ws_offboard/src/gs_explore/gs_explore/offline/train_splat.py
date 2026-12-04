@@ -27,6 +27,7 @@ import yaml
 from gs_explore.core.config import Config
 from gs_explore.core.determinism import seed_everything
 from gs_explore.core.gaussians import save_ply
+from gs_explore.online.live import write_cameras
 from gs_explore.core.keyframes import KeyframeSelector, laplacian_variance, select_keyframes
 from gs_explore.core.metrics import psnr, ssim
 from gs_explore.core.render import RenderFn
@@ -96,6 +97,7 @@ def train_splat(cfg: Config, run_dir: Path, out_dir: Path, seed: int = 0,
                      st.loss_mean, st.num_gaussians, st.iters / max(st.seconds, 1e-9))
 
     save_ply(trainer.params, out / 'point_cloud.ply')
+    write_cameras(trainer.views, out / 'cameras.json')
     rows = _evaluate(trainer, run, test_idx, cfg, device, out / 'renders')
     vals = lambda k: [r[k] for r in rows if np.isfinite(r[k])]  # noqa: E731
     metrics = {

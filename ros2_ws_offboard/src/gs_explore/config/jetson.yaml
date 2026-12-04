@@ -18,6 +18,7 @@ camera:
   depth_min_m: 0.3
   depth_max_m: 6.0
   image_downscale: 2       # 1280x720 -> 640x360: 4x fewer pixels per iteration
+  depth_edge_rel: 0.05     # drop stereo "flying pixels" at depth edges (floaters)
 
 keyframes:                 # SAME rule as onboard.yaml / offline.yaml
   min_translation_m: 0.15
@@ -30,7 +31,11 @@ model:
     source: depth
     pixel_stride: 8
     opacity: 0.1
+    seed_mask_alpha: 0.5     # each keyframe seeds only what earlier ones don't explain
+    seed_mask_depth_rel: 0.1
   max_gaussians: 400000
+  max_scale_m: 0.5
+  max_anisotropy: 10.0
 
 strategy:
   type: mcmc               # hard cap on Gaussians = predictable memory

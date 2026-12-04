@@ -9,6 +9,7 @@ degree raised every `sh_degree_interval` steps.
 from __future__ import annotations
 
 import dataclasses
+import math
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,8 +20,9 @@ import torch
 
 from gs_explore.core.config import Config, ConfigError
 from gs_explore.core.gaussians import (_empty, activated, append_gaussians,
-                                       backproject_rgbd, make_gaussians, to_parameters)
-from gs_explore.core.geometry import invert_pose
+                                       backproject_rgbd, make_gaussians, remove_gaussians,
+                                       to_parameters)
+from gs_explore.core.geometry import drop_depth_edges, invert_pose
 from gs_explore.core.metrics import ssim
 from gs_explore.core.render import RenderFn, gsplat_render
 from gs_explore.core.runpkg import Intrinsics, resize_image
@@ -121,6 +123,7 @@ class Trainer:
         self.scene_scale: Optional[float] = (None if cfg.train.scene_scale == 'auto'
                                              else float(cfg.train.scene_scale))
         self._perm: List[int] = []
+        self.seed_stats = {'seeded': 0, 'masked_out': 0, 'pruned': 0, 'dropped_at_cap': 0}
 
     # ── data ──
     @property
@@ -128,32 +131,92 @@ class Trainer:
         return int(self.params['means'].shape[0])
 
     def add_views(self, views: Sequence[TrainView]) -> int:
-        """Register keyframes and seed Gaussians from their depth. Returns # added."""
+        """Register keyframes and seed Gaussians from their depth. Returns # added.
+
+        Views are seeded one at a time, so with model.init.seed_mask_alpha each one only
+        fills in what the map (including the views before it) doesn't explain yet. At
+        max_gaussians, model.prune_opacity makes room by removing the faintest Gaussians;
+        seeds that still don't fit are dropped (counted in seed_stats['dropped_at_cap'])."""
         if not views:
             return 0
+        c = self.cfg.camera
+        if c.depth_edge_rel is not None:
+            for v in views:
+                v.depth_np = drop_depth_edges(v.depth_np, c.depth_edge_rel)
+                v.depth = torch.as_tensor(v.depth_np, dtype=torch.float32, device=self.device)
         self.views.extend(views)
         if self.scene_scale is None:
             centers = np.stack([v.T_np[:3, 3] for v in self.views])
             spread = np.linalg.norm(centers - centers.mean(0), axis=1).max()
             self.scene_scale = max(1.1 * float(spread), 1.0)
-        m, c = self.cfg.model, self.cfg.camera
-        pts, cols, rads = [], [], []
+        m = self.cfg.model
+        added = 0
         for v in views:
-            p, col, r = backproject_rgbd(v.rgb_np, v.depth_np, v.K_np, v.T_np,
-                                         m.init.pixel_stride, c.depth_min_m, c.depth_max_m)
-            pts.append(p), cols.append(col), rads.append(r)
-        pts, cols, rads = np.concatenate(pts), np.concatenate(cols), np.concatenate(rads)
-        room = m.max_gaussians - self.num_gaussians
-        if len(pts) > room:
-            keep = torch.randperm(len(pts), generator=self.gen)[:max(room, 0)].sort().values.numpy()
-            pts, cols, rads = pts[keep], cols[keep], rads[keep]
-        new = make_gaussians(pts, cols, rads, m.sh_degree, m.init.opacity, self.device)
-        if not self.optimizers:
-            self.params = to_parameters(new, self.device)
-            self._init_optimizers()
-        else:
-            append_gaussians(self.params, self.optimizers, new, self.strategy_state)
-        return len(pts)
+            mask = self._seed_mask(v)
+            pts, cols, rads = backproject_rgbd(v.rgb_np, v.depth_np, v.K_np, v.T_np,
+                                               m.init.pixel_stride, c.depth_min_m, c.depth_max_m,
+                                               mask)
+            if mask is not None:          # sample grid of backproject_depth
+                st = m.init.pixel_stride
+                self.seed_stats['masked_out'] += int((~mask[st // 2::st, st // 2::st]).sum())
+            room = m.max_gaussians - self.num_gaussians
+            if len(pts) > room and m.prune_opacity is not None and self.optimizers:
+                room += self._prune_faint(len(pts) - room, m.prune_opacity)
+            if len(pts) > room:
+                self.seed_stats['dropped_at_cap'] += len(pts) - max(room, 0)
+                keep = torch.randperm(len(pts), generator=self.gen)[:max(room, 0)].sort().values.numpy()
+                pts, cols, rads = pts[keep], cols[keep], rads[keep]
+            new = make_gaussians(pts, cols, rads, m.sh_degree, m.init.opacity, self.device)
+            if not self.optimizers:
+                self.params = to_parameters(new, self.device)
+                self._init_optimizers()
+            else:
+                append_gaussians(self.params, self.optimizers, new, self.strategy_state)
+            added += len(pts)
+        self.seed_stats['seeded'] += added
+        return added
+
+    @torch.no_grad()
+    def _seed_mask(self, v: TrainView) -> Optional[np.ndarray]:
+        """Pixels the current map doesn't explain: low rendered opacity, or (optionally) a
+        rendered surface well behind the observed one. None = seed everywhere."""
+        init = self.cfg.model.init
+        if init.seed_mask_alpha is None or self.num_gaussians == 0:
+            return None
+        out, alpha, _ = self.render(v.viewmat[None], v.K[None], v.width, v.height,
+                                    render_mode='RGB+ED')
+        alpha = alpha[0, ..., 0]
+        mask = alpha < init.seed_mask_alpha
+        if init.seed_mask_depth_rel is not None:
+            obs = v.depth
+            mask |= (obs > 0) & (out[0, ..., 3] - obs > init.seed_mask_depth_rel * obs)
+        return mask.cpu().numpy()
+
+    @torch.no_grad()
+    def _prune_faint(self, need: int, max_opacity: float) -> int:
+        """Remove up to `need` Gaussians with opacity < max_opacity, faintest first."""
+        op = torch.sigmoid(self.params['opacities'])
+        cand = torch.nonzero(op < max_opacity).squeeze(1)
+        if len(cand) == 0:
+            return 0
+        drop = cand[torch.argsort(op[cand])[:need]]
+        keep = torch.ones(self.num_gaussians, dtype=torch.bool, device=op.device)
+        keep[drop] = False
+        remove_gaussians(self.params, self.optimizers, keep, self.strategy_state)
+        self.seed_stats['pruned'] += len(drop)
+        return len(drop)
+
+    @torch.no_grad()
+    def _limit_shapes(self) -> None:
+        m = self.cfg.model
+        s = self.params['scales']
+        if s.shape[0] == 0 or (m.max_scale_m is None and m.max_anisotropy is None):
+            return
+        if m.max_anisotropy is not None:
+            mid = s.data.median(dim=1).values
+            s.data.copy_(torch.minimum(s.data, (mid + math.log(m.max_anisotropy))[:, None]))
+        if m.max_scale_m is not None:
+            s.data.clamp_(max=math.log(m.max_scale_m))
 
     def _init_optimizers(self) -> None:
         lr = self.cfg.train.lr
@@ -260,6 +323,7 @@ class Trainer:
             elif self.cfg.strategy.type == 'mcmc':
                 self.strategy.step_post_backward(self.params, self.optimizers, self.strategy_state,
                                                  self.step_count, info, lr=means_lr)
+            self._limit_shapes()
             self.step_count += 1
             stats.iters += 1
             total += float(loss.item())

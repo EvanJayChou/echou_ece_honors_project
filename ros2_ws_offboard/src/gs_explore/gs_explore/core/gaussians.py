@@ -37,13 +37,16 @@ def num_sh_bases(degree: int) -> int:
 
 def backproject_rgbd(rgb: np.ndarray, depth_m: np.ndarray, K: np.ndarray,
                      T_world_cam: np.ndarray, stride: int, depth_min: float,
-                     depth_max: float):
-    """Sample every `stride`-th pixel with valid depth.
+                     depth_max: float, mask: Optional[np.ndarray] = None):
+    """Sample every `stride`-th pixel with valid depth (and mask[v, u], if given).
 
     Returns world points (M,3), colors in [0,1] (M,3), and a per-point radius (M,):
     the footprint of one sample (stride pixels) at its depth.
     """
     pts, v, u, z = backproject_depth(depth_m, K, T_world_cam, stride, depth_min, depth_max)
+    if mask is not None:
+        keep = mask[v, u]
+        pts, v, u, z = pts[keep], v[keep], u[keep], z[keep]
     colors = rgb[v, u].astype(np.float32) / 255.0
     radius = z * stride / (0.5 * (K[0, 0] + K[1, 1])) * 0.5
     return pts.astype(np.float32), colors, radius.astype(np.float32)
@@ -113,6 +116,32 @@ def append_gaussians(params: torch.nn.ParameterDict, optimizers: Dict[str, torch
             if torch.is_tensor(v) and v.dim() > 0 and v.shape[0] == n_old:
                 strategy_state[key] = torch.cat(
                     [v, torch.zeros((n_new, *v.shape[1:]), device=v.device, dtype=v.dtype)])
+
+
+@torch.no_grad()
+def remove_gaussians(params: torch.nn.ParameterDict, optimizers: Dict[str, torch.optim.Optimizer],
+                     keep: torch.Tensor, strategy_state: Optional[dict] = None) -> None:
+    """Keep only Gaussians where `keep` (bool [N]) is true, slicing every entry, its Adam
+    moments and per-Gaussian strategy state alike (the inverse of append_gaussians)."""
+    n_old = params['means'].shape[0]
+    for name in list(params.keys()):
+        old = params[name]
+        p = torch.nn.Parameter(old.data[keep], requires_grad=old.requires_grad)
+        params[name] = p
+        opt = optimizers.get(name)
+        if opt is None:
+            continue
+        state = opt.state.pop(old, {})
+        for key, v in list(state.items()):
+            if key != 'step' and torch.is_tensor(v) and v.dim() > 0 and v.shape[0] == n_old:
+                state[key] = v[keep]
+        opt.param_groups[0]['params'] = [p]
+        if state:
+            opt.state[p] = state
+    if strategy_state:
+        for key, v in list(strategy_state.items()):
+            if torch.is_tensor(v) and v.dim() > 0 and v.shape[0] == n_old:
+                strategy_state[key] = v[keep]
 
 
 def activated(params: torch.nn.ParameterDict) -> Dict[str, torch.Tensor]:

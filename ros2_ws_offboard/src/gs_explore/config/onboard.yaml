@@ -21,11 +21,12 @@ camera:
   depth_min_m: 0.3
   depth_max_m: 6.0         # indoor room
   image_downscale: 4       # 1280x720 -> 320x180
+  depth_edge_rel: 0.05     # drop stereo "flying pixels" at depth edges (floaters)
 
 keyframes:                 # SAME rule as offline.yaml (core/keyframes.py)
   min_translation_m: 0.15
   min_rotation_rad: 0.20
-  min_laplacian_var: null
+  min_laplacian_var: 100.0 # skip blurry frames (was off here; offline.yaml always had 100)
 
 model:
   sh_degree: 0             # view-independent color
@@ -33,12 +34,18 @@ model:
     source: depth
     pixel_stride: 4        # at 320x180: up to 3600 new Gaussians per keyframe
     opacity: 0.1
+    seed_mask_alpha: 0.5     # seed only where the map doesn't explain the keyframe yet;
+    seed_mask_depth_rel: 0.1 #   without this the cap filled within ~40 keyframes and new
+                             #   areas were covered by stretching old Gaussians (needles)
   max_gaussians: 150000
+  prune_opacity: 0.05        # at the cap: remove the faintest Gaussians to make room
+  max_scale_m: 0.25          # no Gaussian longer than this (smears)
+  max_anisotropy: 8.0        # longest axis <= 8x the middle one (needles; flat discs are fine)
 
 strategy:
   type: mcmc               # hard cap = predictable memory and cycle time
   params:
-    cap_max: 150000
+    cap_max: 120000        # MCMC grows to this; the last 30k are headroom for new keyframes
     refine_every: 100
     refine_start_iter: 300
     refine_stop_iter: 100000000   # online training never "finishes"

@@ -35,7 +35,8 @@ from typing import Dict, Optional
 import numpy as np
 
 from gs_explore.core.config import Config
-from gs_explore.core.keyframes import KeyframeSelector, select_keyframes
+from gs_explore.core.keyframes import KeyframeSelector, laplacian_variance, select_keyframes
+from gs_explore.core.geometry import drop_depth_edges
 from gs_explore.core.occupancy import OccupancyGrid, integrate_depth
 from gs_explore.core.proxy import ViewCountProxy
 from gs_explore.core.runpkg import RunPackage, resize_image
@@ -111,7 +112,10 @@ def proxy_eval(cfg: Config, run_dir: Path, splat_ply: Path, out_dir: Path, every
     rng = np.random.default_rng(cfg.seed)
     ds, rds = cfg.camera.image_downscale, cfg.uncertainty.render_downscale
 
-    kf = select_keyframes(run.poses(), KeyframeSelector.from_cfg(cfg.keyframes))
+    sel = KeyframeSelector.from_cfg(cfg.keyframes)     # the onboard rule, incl. its blur filter
+    sharp = ([laplacian_variance(run.load_rgb(i)) for i in range(len(run.frames))]
+             if sel.needs_sharpness else None)
+    kf = select_keyframes(run.poses(), sel, sharp)
     source, points = _decision_points(run, every_s)
     log.info('%s: %d keyframes, %d %s decision points, %d Gaussians', run.run_id, len(kf),
              len(points), source, params['means'].shape[0])
@@ -133,6 +137,8 @@ def proxy_eval(cfg: Config, run_dir: Path, splat_ply: Path, out_dir: Path, every
             i = kf[j]
             T = run.frames[i].T_world_cam
             depth = resize_image(run.load_depth_m(i), ds, depth=True).astype(np.float32)
+            if cfg.camera.depth_edge_rel is not None:     # as onboard (to_keyframes)
+                depth = drop_depth_edges(depth, cfg.camera.depth_edge_rel)
             view = make_view(resize_image(run.load_rgb(i), ds), depth, intr, T, 1, device,
                              run.frames[i].stamp_ns)
             gaussmi.update(params, view)

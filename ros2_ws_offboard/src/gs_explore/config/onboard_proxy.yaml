@@ -17,11 +17,12 @@ camera:
   depth_min_m: 0.3
   depth_max_m: 6.0         # indoor room
   image_downscale: 4       # 1280x720 -> 320x180
+  depth_edge_rel: 0.05     # same as onboard.yaml: drop stereo flying pixels
 
 keyframes:                 # SAME rule as offline.yaml (core/keyframes.py)
   min_translation_m: 0.15
   min_rotation_rad: 0.20
-  min_laplacian_var: null
+  min_laplacian_var: 100.0 # same rule as onboard.yaml / offline.yaml
 
 # model / strategy / train: unused by the proxy; kept identical to onboard.yaml.
 model:

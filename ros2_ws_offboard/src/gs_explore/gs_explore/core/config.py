@@ -45,6 +45,9 @@ class CameraCfg:
     depth_min_m: float = 0.3
     depth_max_m: float = 6.0
     image_downscale: int = 1
+    # Drop depth pixels at depth discontinuities (stereo "flying pixels" between a foreground
+    # edge and the background): 3x3 depth range > this fraction of the depth. None = keep all.
+    depth_edge_rel: Optional[float] = None
 
 
 @dataclass
@@ -60,6 +63,11 @@ class InitCfg:
     source: str = 'depth'
     pixel_stride: int = 8
     opacity: float = 0.1
+    # Seed new Gaussians only where the map doesn't explain the new keyframe yet (rendered
+    # opacity below seed_mask_alpha, or the rendered surface more than seed_mask_depth_rel
+    # x depth behind the observed one). None = seed every sampled pixel.
+    seed_mask_alpha: Optional[float] = None
+    seed_mask_depth_rel: Optional[float] = None
 
 
 @dataclass
@@ -67,6 +75,13 @@ class ModelCfg:
     sh_degree: int = 0
     init: InitCfg = field(default_factory=InitCfg)
     max_gaussians: int = 1_000_000
+    # At max_gaussians, remove Gaussians fainter than this (faintest first) to make room for
+    # a new keyframe's seeds. None = new seeds beyond the cap are dropped.
+    prune_opacity: Optional[float] = None
+    # Shape limits, enforced after every step: no axis longer than max_scale_m, and the
+    # longest axis at most max_anisotropy x the middle one (no needles; flat discs are fine).
+    max_scale_m: Optional[float] = None
+    max_anisotropy: Optional[float] = None
 
 
 @dataclass
@@ -409,6 +424,16 @@ def _validate(cfg: Config) -> None:
         raise ConfigError('model.sh_degree must be in 0..4')
     if cfg.camera.image_downscale < 1:
         raise ConfigError('camera.image_downscale must be >= 1')
+    for where, v, lo, hi in (('camera.depth_edge_rel', cfg.camera.depth_edge_rel, 0.0, None),
+                             ('model.init.seed_mask_alpha', cfg.model.init.seed_mask_alpha, 0.0, 1.0),
+                             ('model.init.seed_mask_depth_rel', cfg.model.init.seed_mask_depth_rel, 0.0, None),
+                             ('model.prune_opacity', cfg.model.prune_opacity, 0.0, 1.0),
+                             ('model.max_scale_m', cfg.model.max_scale_m, 0.0, None),
+                             ('model.max_anisotropy', cfg.model.max_anisotropy, 1.0, None)):
+        if v is not None and (v <= lo or (hi is not None and v > hi)):
+            raise ConfigError(f'{where} must be > {lo}' + (f' and <= {hi}' if hi is not None else ''))
+    if cfg.model.init.seed_mask_depth_rel is not None and cfg.model.init.seed_mask_alpha is None:
+        raise ConfigError('model.init.seed_mask_depth_rel needs seed_mask_alpha')
     if cfg.uncertainty is not None:
         u = cfg.uncertainty
         if u.method not in ('gaussmi', 'proxy'):

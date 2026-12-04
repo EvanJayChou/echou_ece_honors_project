@@ -17,7 +17,7 @@ Design: [docs/3dgs_design.md](../../../docs/3dgs_design.md).
 | `gs_explore/offline/` | `export`, `align`, `retrain`, `proxy_eval`, the S3/directory store and the three NRP stages, `train_splat` | export/align/prep: no PyTorch, no GPU |
 | `config/` | `onboard.yaml`, `onboard_proxy.yaml`, `offline.yaml` (the benchmark), `jetson.yaml` (a splat on the Jetson); loading is strict (unknown keys are errors) | |
 | `gs_explore/viewer.py` | `view`: browse a splat in a web browser, rendered with gsplat on this machine | PyTorch + gsplat + viser |
-| `test/` | 70 tests on a synthetic room and a synthetic rover bag | CPU only |
+| `test/` | 78 tests on a synthetic room and a synthetic rover bag | CPU only |
 
 Commands (`gs-explore` after `pip install`, or `python -m gs_explore` anywhere):
 
@@ -49,7 +49,7 @@ scripts/teleop_3dgs.sh [--joy] [--record]
 It starts the live mapper (`live_mapper_node`, the planner's own mapper with `onboard.yaml`) in the rover-splat image, then LiDAR + GLIM, the OAK-D and `keyframe_bridge` with keyboard teleop in the dev container. No planner, no goals. Watch in RViz (fixed frame `glim_map`):
 - `/gs_explore/render` (Image): camera | splat render | GauSS-MI uncertainty (bright = not yet learned) at the newest keyframe
 - `/gs_explore/gaussians` (PointCloud2): Gaussian centers in their colors
-- `/gs_explore/status`: keyframes, Gaussians, loss, PSNR on the newest keyframe
+- `/gs_explore/status`: keyframes, Gaussians, loss, PSNR on the newest keyframe, and seeding counters: `seeded`, `masked_out` (already explained by the map), `pruned` (faint ones removed at the cap), `dropped_at_cap` (should stay 0; if it grows, the cap is too small)
 
 The splat is saved to `/tmp/rover/live_map_<time>/map_latest.ply` every minute and `map_final.ply` when you quit; the mapper log is `/tmp/rover/live_mapper.log`.
 
@@ -63,7 +63,7 @@ scripts/view_splat.sh /tmp/rover/live_map_<time>  # or any .ply / splats/<run>/ 
 scripts/view_splat.sh --latest --watch            # during a live run: reloads map_latest.ply as it's rewritten
 ```
 
-Then open `http://localhost:8080` on the Jetson, or `http://<jetson-ip>:8080` from a laptop. gsplat renders every frame on the Jetson's GPU (the same renderer the mapper trains with); the browser only shows the images, so it needs no GPU and no internet. Drag to orbit, scroll to zoom, right-drag to pan. The panel switches RGB / depth (near blue, far red) / opacity (white where the map has coverage), sets the resolution, and hides faint Gaussians ("Min opacity", for floaters). Elsewhere: `pip install -e ".[view]"` and `python -m gs_explore view <ply>` on any CUDA machine. The `.ply` files are in the standard 3DGS layout, so other splat viewers open them too.
+Then open `http://localhost:8080` on the Jetson, or `http://<jetson-ip>:8080` from a laptop. gsplat renders every frame on the Jetson's GPU (the same renderer the mapper trains with); the browser only shows the images, so it needs no GPU and no internet. Drag to orbit, scroll to zoom, right-drag to pan. The panel switches RGB / depth (near blue, far red) / opacity (white where the map has coverage), sets the resolution, and hides faint Gaussians ("Min opacity", for floaters). **Judge a map from "Go to keyframe" first** (it uses `cameras.json`, written next to every live map and `train` splat): a splat only has to look right near the camera poses it was trained on, and any splat breaks up when viewed from far outside them. Elsewhere: `pip install -e ".[view]"` and `python -m gs_explore view <ply>` on any CUDA machine. The `.ply` files are in the standard 3DGS layout, so other splat viewers open them too.
 
 ## Exploring with it (on the rover)
 
