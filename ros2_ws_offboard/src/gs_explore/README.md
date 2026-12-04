@@ -120,7 +120,7 @@ scripts/splat_from_bag.sh --selftest [--config .../onboard.yaml]       # does gs
 scripts/splat_from_bag.sh bags/<bag>                                    # GLIM -> export -> train
 ```
 
-Outputs: `bags/<bag>_glim/`, `runs/<bag>/` and `splats/<bag>/` (`point_cloud.ply`, `renders/` with ground truth | render for held-back frames, `metrics.json`). Re-running skips finished steps and resumes training from its checkpoint. Config: `config/jetson.yaml` (640×360, SH degree 1, ≤ 400k Gaussians, 10k iterations; first guesses).
+Outputs: `bags/<bag>_glim/`, `runs/<bag>/` and `splats/<bag>/` (`point_cloud.ply`, `renders/` with ground truth | render for held-back frames, `metrics.json`). Re-running skips finished steps and resumes training from its checkpoint. Config: `config/jetson.yaml` (640×360, SH degree 1, ≤ 400k Gaussians, 10k iterations; first guesses). For a sharper splat: `--config ros2_ws_offboard/src/gs_explore/config/jetson_hq.yaml --run-id <bag>_hq` (3–4x more training views, 30k iterations; roughly 3x longer, resumable).
 
 ## Tests
 

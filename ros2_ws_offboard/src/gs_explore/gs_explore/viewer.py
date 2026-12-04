@@ -220,7 +220,12 @@ def serve(ply, host: str = '0.0.0.0', port: int = 8080, device: str = 'cuda:0',
         client.camera.look_at = center
 
     def on_connect(client) -> None:
-        home(client)
+        # Start where the rover's camera was: the overview (Reset view) is far outside the
+        # training views, where any splat breaks up into needles and blobs.
+        if view.cameras:
+            go_to_keyframe(client)
+        else:
+            home(client)
         with lock:
             clients[client.client_id] = {'client': client, 'moved_at': time.monotonic(),
                                          'dirty': True, 'full': False}

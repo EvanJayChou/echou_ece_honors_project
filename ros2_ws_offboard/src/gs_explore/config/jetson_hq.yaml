@@ -1,0 +1,117 @@
+# gs_explore on the Jetson Orin Nano: a denser, longer offline splat than jetson.yaml.
+# Used with scripts/splat_from_bag.sh --config <this> --run-id <bag>_hq. NOT the benchmark
+# config (benchmark numbers come only from offline.yaml on NRP, docs/3dgs_design.md §7.3).
+#
+# Differences from jetson.yaml (the first Jetson splat: 89 of 420+ frames used, PSNR 19.6):
+#   keyframes  0.05 m / 0.08 rad instead of 0.15 m / 0.20 rad: ~3-4x more training views
+#              (the planner's sparse rule suits planning, not reconstruction)
+#   iters      30000 instead of 10000 (gsplat's usual budget); densification until 25000
+#   depth loss 0.1 instead of 0.05: geometry follows the real surfaces more closely
+# Held-out views are every 8th keyframe, so with denser keyframes they sit closer to the
+# training views: compare PSNR between the two configs with that in mind.
+# Memory: every training view stays on the GPU (~1.6 MB each at 640x360), so ~350 views
+# take ~0.6 GB on top of the Gaussians; stop the robot stack first, as for jetson.yaml.
+
+schema_version: 1
+mode: offline
+seed: 0
+
+devices:
+  train: cuda:0
+
+camera:
+  depth_scale: 0.001
+  depth_min_m: 0.3
+  depth_max_m: 6.0
+  image_downscale: 2       # 1280x720 -> 640x360: 4x fewer pixels per iteration
+  depth_edge_rel: 0.05     # drop stereo "flying pixels" at depth edges (floaters)
+
+keyframes:                 # denser than the shared planner rule (see header)
+  min_translation_m: 0.05
+  min_rotation_rad: 0.08
+  min_laplacian_var: 100.0
+
+model:
+  sh_degree: 1             # 12 color coefficients per Gaussian instead of 48
+  init:
+    source: depth
+    pixel_stride: 8
+    opacity: 0.1
+    seed_mask_alpha: 0.5     # each keyframe seeds only what earlier ones don't explain
+    seed_mask_depth_rel: 0.1
+  max_gaussians: 400000
+  max_scale_m: 0.5
+  max_anisotropy: 10.0
+
+strategy:
+  type: mcmc               # hard cap on Gaussians = predictable memory
+  params:
+    cap_max: 400000
+    refine_every: 100
+    refine_start_iter: 500
+    refine_stop_iter: 25000
+  opacity_reg: 0.01
+  scale_reg: 0.01
+
+train:
+  iters: 30000
+  # Per invocation. Exceeding it stops with exit code 3 after the last checkpoint;
+  # re-running the same command resumes.
+  wall_clock_limit_s: 14400
+  scene_scale: auto
+  sh_degree_interval: 1000
+  packed: true             # lower memory, slightly slower (gsplat docs)
+  deterministic: true
+  loss:
+    lambda_dssim: 0.2
+    lambda_depth: 0.1
+  lr:
+    means: 1.6e-4
+    means_final_factor: 0.01
+    scales: 5.0e-3
+    quats: 1.0e-3
+    opacities: 5.0e-2
+    sh0: 2.5e-3
+    shN: 1.25e-4
+
+export:
+  color_topic: /oakd/color/image_raw
+  depth_topic: /oakd/depth/image_raw
+  camera_info_topic: /oakd/color/camera_info
+  lidar_topic: /livox/lidar
+  mission_topic: /mission/control
+  decision_topic: /gs_explore/cycle   # onboard planner decisions -> decisions.jsonl
+  lidar_frame: livox_frame
+  base_frame: base_link
+  max_pose_gap_s: 0.15
+  rgb_format: png
+  map_every_n_scans: 5
+  map_voxel_m: 0.05
+  lidar_min_range_m: 0.3
+  lidar_max_range_m: 20.0
+
+align:                     # unused by `train`; required by the offline schema
+  voxel_m: 0.05
+  max_correspondence_m: 0.3
+  iterations: 60
+  normal_neighbors: 20
+  min_fitness: 0.6
+  max_rmse_m: 0.05
+
+eval:                      # `train` reports PSNR/SSIM on its own hold-out frames
+  heldout:
+    min_translation_m: 0.3
+    min_rotation_rad: 0.3
+    max_views: 80
+    min_laplacian_var: null
+  pose_refine_iters: 0
+  pose_refine_lr: 1.0e-3
+  metrics: [psnr, ssim]
+  lpips_net: alex
+  coverage:
+    voxel_m: 0.05
+    surface_dist_m: 0.05
+    min_opacity: 0.5
+    depth_stride: 8
+    room_bounds: null
+  save_renders: false
