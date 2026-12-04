@@ -67,7 +67,7 @@ GLIM:  glim_map → glim_odom → glim_imu → glim_lidar   (separate tree on pu
 ## Repo layout
 
 - `ros2_ws/src/`: onboard packages. `robot_slam` (launch files, EKF/Nav2/slam_toolbox/GLIM configs, URDF, RViz, `scan_relay_node`, `cmd_vel_to_ackermann_node`), `frontier_explorer`, `livox_bringup`, `livox_ros_driver2` (git submodule), `oakd_publisher`, `keyframe_bridge`, `exploration_msgs` (unused since the planner moved onboard), `ackermann_mux`, `vesc`, `ucsd_robocar_hub2`
-- `ros2_ws_offboard/`: `src/gs_explore`, which despite the folder name runs on both sides: the onboard planner node (`gs_explore.ros.explorer_node`), GauSS-MI and view-count scoring, and the NRP batch CLI (`export`/`align`/`prep`/`retrain`/`proxy-eval`/`push`/`train`/`selftest`/`replay`/`view`; see its README for what is verified). Also `docker/Dockerfile.retrain` (NRP batch image) and `deploy/nrp/` (`render_job.py` + `nrp.env`).
+- `ros2_ws_offboard/`: `src/gs_explore`, which despite the folder name runs on both sides: the onboard planner node (`gs_explore.ros.explorer_node`), GauSS-MI and view-count scoring, and the NRP batch CLI (`export`/`align`/`prep`/`retrain`/`proxy-eval`/`push`/`train`/`selftest`/`replay`/`view`/`export-ns`/`eval-splat`; see its README for what is verified). Also `docker/Dockerfile.retrain` (NRP batch image) and `deploy/nrp/` (`render_job.py` + `nrp.env`).
 - `scripts/`: one-command launchers per test; logs go to `/tmp/rover/`
 - `docker/`: dev container (`docker/dev.sh up|shell|down`); `Dockerfile.splat` (rover-splat: NGC PyTorch + gsplat + minimal ROS 2 Jazzy, for the onboard GauSS-MI planner and offline splats on the Jetson)
 - `docs/`: see the README's Documentation list. `glim.md`, `software_systems.md` and `full_stage_testing.md` are the most relevant to this plan.
@@ -88,7 +88,7 @@ scripts/view_splat.sh <ply|dir> | --latest [--watch]   # Jetson HOST: browse a s
 scripts/nbv_explore.sh [--proxy] [--shadow]      # NBV exploration (arm C); --proxy = no-GPU planner in the dev container
 scripts/gs_mapper.sh [--shadow]                   # Jetson HOST: the GauSS-MI planner (rover-splat image), with nbv_explore.sh
 scripts/record.sh --benchmark --arm <frontier|nbv|nbv_proxy|heldout>   # benchmark bag (incl. /gs_explore/cycle)
-python -m gs_explore export|align|prep|retrain|proxy-eval|push|train|selftest|replay|view   # ros2_ws_offboard/src/gs_explore
+python -m gs_explore export|align|prep|retrain|proxy-eval|push|train|selftest|replay|view|export-ns|eval-splat   # ros2_ws_offboard/src/gs_explore
 scripts/splat_from_bag.sh [--selftest|--glim-only] bags/<bag>  # Jetson host, stack stopped: GLIM [-> export -> splat]
 scripts/nrp_batch.sh bags/<bag> --arm A --session S --heldout RUN [--dry-run|--upload-only|--skip-upload]   # NRP batch
 ```

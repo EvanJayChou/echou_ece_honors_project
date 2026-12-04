@@ -17,7 +17,7 @@ Design: [docs/3dgs_design.md](../../../docs/3dgs_design.md).
 | `gs_explore/offline/` | `export`, `align`, `retrain`, `proxy_eval`, the S3/directory store and the three NRP stages, `train_splat` | export/align/prep: no PyTorch, no GPU |
 | `config/` | `onboard.yaml`, `onboard_proxy.yaml`, `offline.yaml` (the benchmark), `jetson.yaml` (a splat on the Jetson); loading is strict (unknown keys are errors) | |
 | `gs_explore/viewer.py` | `view`: browse a splat in a web browser, rendered with gsplat on this machine | PyTorch + gsplat + viser |
-| `test/` | 78 tests on a synthetic room and a synthetic rover bag | CPU only |
+| `test/` | 81 tests on a synthetic room and a synthetic rover bag | CPU only |
 
 Commands (`gs-explore` after `pip install`, or `python -m gs_explore` anywhere):
 
@@ -32,6 +32,8 @@ train       build a splat from one run, resumable          (GPU; e.g. on the Jet
 selftest    synthetic scene through gsplat + the trainer    (GPU; "does this device work?")
 replay      run the onboard planner open-loop over a run    (GPU for gaussmi; CPU for proxy)
 view        browse a splat .ply in a web browser            (GPU renders; any browser views)
+export-ns   run package -> Nerfstudio dataset (splatfacto)  (any machine)
+eval-splat  score any 3DGS .ply on the held-out keyframes   (GPU; e.g. splatfacto's)
 ```
 
 The onboard node: `python -m gs_explore.ros.explorer_node --config <onboard*.yaml> [--out DIR] [--auto-start] [--shadow]` (or `ros2 run gs_explore explorer_node ...` after `scripts/build.sh offboard`).
@@ -121,6 +123,23 @@ scripts/splat_from_bag.sh bags/<bag>                                    # GLIM -
 ```
 
 Outputs: `bags/<bag>_glim/`, `runs/<bag>/` and `splats/<bag>/` (`point_cloud.ply`, `renders/` with ground truth | render for held-back frames, `metrics.json`). Re-running skips finished steps and resumes training from its checkpoint. Config: `config/jetson.yaml` (640×360, SH degree 1, ≤ 400k Gaussians, 10k iterations; first guesses). For a sharper splat: `--config ros2_ws_offboard/src/gs_explore/config/jetson_hq.yaml --run-id <bag>_hq` (3–4x more training views, 30k iterations; roughly 3x longer, resumable).
+
+## A reference reconstructor: Nerfstudio splatfacto
+
+Same data, same held-out keyframes, same renderer and metrics as `train`; only the training differs. So it answers whether our trainer or the capture limits quality, and for the benchmark it's a second reconstructor (every arm through the same one, same settings).
+
+```bash
+# 1. anywhere (no GPU): the dataset, with the config you compare against
+python -m gs_explore export-ns --config config/jetson_hq.yaml --run runs/<run> --out ns/<run>
+# 2. on a CUDA machine with nerfstudio 1.1.5 (not the Jetson): copy ns/<run> over, then
+ns/<run>/run_splatfacto.sh            # ns-train splatfacto (30k) -> splatfacto/splat.ply
+# 3. back here (GPU: the rover-splat image on the Jetson works): our metrics on the same frames
+python -m gs_explore eval-splat --config config/jetson_hq.yaml --run runs/<run> --dataset ns/<run> \
+    --splat ns/<run>/splatfacto/splat.ply --ns-transforms ns/<run>/splatfacto/dataparser_transforms.json \
+    --out splats/<run>_splatfacto
+```
+
+Compare `splats/<run>_splatfacto/metrics.json` with `splats/<run>/metrics.json` from `train` with the same config (same `per_view` frames); `scripts/view_splat.sh splats/<run>_splatfacto` shows it in the world frame. Nerfstudio's own `ns-eval` numbers are written too (`splatfacto_ns_eval.json`) but use its renderer and background, so they aren't the comparison. The dataset must be trained with `--orientation-method none` (the script does): eval-splat undoes Nerfstudio's scale and translation, and refuses a rotated world.
 
 ## Tests
 

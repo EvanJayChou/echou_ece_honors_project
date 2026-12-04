@@ -10,6 +10,8 @@
   selftest    synthetic scene through gsplat + the trainer    (GPU; "does this device work?")
   replay      run the onboard planner open-loop over a run    (GPU for gaussmi; CPU for proxy)
   view        browse a splat .ply in a web browser            (GPU renders; any browser views)
+  export-ns   run package -> Nerfstudio dataset (splatfacto)  (any machine)
+  eval-splat  score any 3DGS .ply on the held-out keyframes   (GPU; e.g. splatfacto's)
 
 The live onboard planner is a ROS 2 node: python -m gs_explore.ros.explorer_node.
 
@@ -154,6 +156,27 @@ def _cmd_selftest(a) -> int:
     return EXIT_OK if res['passed'] else EXIT_ERROR
 
 
+def _cmd_export_ns(a) -> int:
+    cfg = load_config(a.config)
+    from gs_explore.offline.nerfstudio import export_nerfstudio
+
+    out = export_nerfstudio(cfg, Path(a.run), Path(a.out), a.holdout_every)
+    print(f'{out}\nnext, on a CUDA machine with nerfstudio: {out}/run_splatfacto.sh')
+    return EXIT_OK
+
+
+def _cmd_eval_splat(a) -> int:
+    cfg = load_config(a.config)
+    from gs_explore.offline.nerfstudio import eval_splat
+
+    m = eval_splat(cfg, Path(a.run), Path(a.dataset), Path(a.splat), Path(a.out),
+                   Path(a.ns_transforms) if a.ns_transforms else None, a.device, lpips=a.lpips)
+    print(f"psnr {m['psnr_mean']:.2f}  ssim {m['ssim_mean']:.3f}"
+          + (f"  lpips {m['lpips_mean']:.3f}" if m['lpips_mean'] is not None else '')
+          + f"  ({m['num_test_views']} held-out views) -> {a.out}/metrics.json")
+    return EXIT_OK
+
+
 def _cmd_view(a) -> int:
     from gs_explore.viewer import serve
 
@@ -278,6 +301,26 @@ def build_parser() -> argparse.ArgumentParser:
     rp.add_argument('--run', required=True)
     rp.add_argument('--out', required=True)
     rp.set_defaults(func=_cmd_replay)
+
+    en = sub.add_parser('export-ns', help='run package -> Nerfstudio dataset for splatfacto')
+    en.add_argument('--config', required=True, help='the config you compare against (e.g. jetson_hq.yaml): '
+                    'same keyframes, held-out split and resolution as gs-explore train')
+    en.add_argument('--run', required=True)
+    en.add_argument('--out', required=True, help='new (empty) dataset directory')
+    en.add_argument('--holdout-every', type=int, default=8, help='as gs-explore train')
+    en.set_defaults(func=_cmd_export_ns)
+
+    es = sub.add_parser('eval-splat', help='score a 3DGS .ply on the held-out keyframes (our metrics)')
+    es.add_argument('--config', required=True, help='the same config as export-ns')
+    es.add_argument('--run', required=True)
+    es.add_argument('--dataset', required=True, help='the export-ns directory (split.json)')
+    es.add_argument('--splat', required=True, help='.ply, e.g. <dataset>/splatfacto/splat.ply')
+    es.add_argument('--ns-transforms', default=None,
+                    help="Nerfstudio's dataparser_transforms.json (omit for a splat already in the world frame)")
+    es.add_argument('--out', required=True)
+    es.add_argument('--device', default=None)
+    es.add_argument('--lpips', action='store_true', help='also LPIPS (needs the lpips package)')
+    es.set_defaults(func=_cmd_eval_splat)
 
     v = sub.add_parser('view', help='browse a splat .ply in a web browser (rendered with gsplat here)')
     v.add_argument('ply', help='.ply, or a directory with map_final.ply / point_cloud.ply / map_latest.ply')
