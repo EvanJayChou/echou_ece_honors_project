@@ -137,14 +137,16 @@ class LiveMapper:
         return path
 
 
-def write_cameras(views, path: Path) -> None:
+def write_cameras(views, path: Path, poses=None) -> None:
     """Keyframe cameras next to a splat, for the viewer's "go to keyframe" (OpenCV
-    camera-to-world, pinhole K at the training resolution)."""
+    camera-to-world, pinhole K at the training resolution). `poses` replaces the views'
+    own T_world_cam (e.g. Trainer.train_poses() after train.pose_opt)."""
     import json
 
+    poses = [v.T_np for v in views] if poses is None else poses
     cams = [{'stamp_ns': int(v.stamp_ns), 'width': int(v.width), 'height': int(v.height),
-             'K': np.asarray(v.K_np).tolist(), 'T_world_cam': np.asarray(v.T_np).tolist()}
-            for v in views]
+             'K': np.asarray(v.K_np).tolist(), 'T_world_cam': np.asarray(T).tolist()}
+            for v, T in zip(views, poses)]
     path = Path(path)
     tmp = path.with_name(path.name + '.tmp')
     tmp.write_text(json.dumps(cams))

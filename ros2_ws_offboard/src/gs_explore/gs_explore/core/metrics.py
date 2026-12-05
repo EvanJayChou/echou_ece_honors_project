@@ -39,6 +39,34 @@ def ssim(img: torch.Tensor, ref: torch.Tensor, window: int = 11, sigma: float = 
     return (num / den).mean()
 
 
+def fit_affine_color(img: torch.Tensor, ref: torch.Tensor, num_iters: int = 5,
+                     eps: float = 0.5 / 255) -> torch.Tensor:
+    """`img` (H, W, 3) through the 3x3 + bias colour transform that best maps it to `ref`
+    (least squares), clipped to [0, 1]: held-out views scored without the camera's
+    exposure / white balance, which no model can predict for an unseen image.
+
+    gsplat's examples/lib_bilagrid.py color_correct, restricted to the affine transform the
+    trainer learns per view (train.appearance affine; no quadratic terms): pixels clipped in
+    either image are ignored, and the fit is repeated as the clipped set changes."""
+    x = img.reshape(-1, 3).double()
+    y = ref.reshape(-1, 3).double()
+
+    def unclipped(z):
+        return (z >= eps) & (z <= 1 - eps)
+
+    mask0 = unclipped(x)
+    for _ in range(num_iters):
+        a = torch.cat([x, torch.ones_like(x[:, :1])], 1)          # (P, 4)
+        cols = []
+        for c in range(3):
+            m = (mask0[:, c] & unclipped(x[:, c]) & unclipped(y[:, c])).double()[:, None]
+            am = a * m
+            ata = am.T @ a + 1e-9 * torch.eye(4, dtype=a.dtype, device=a.device)
+            cols.append(torch.linalg.solve(ata, am.T @ y[:, c:c + 1]))
+        x = (a @ torch.cat(cols, 1)).clamp(0, 1)
+    return x.reshape(img.shape).to(img.dtype)
+
+
 def psnr(img: torch.Tensor, ref: torch.Tensor) -> float:
     mse = torch.mean((img.clamp(0, 1) - ref) ** 2).item()
     return float('inf') if mse == 0 else 10.0 * math.log10(1.0 / mse)

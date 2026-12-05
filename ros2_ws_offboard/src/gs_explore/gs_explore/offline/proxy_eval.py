@@ -20,6 +20,10 @@ Gaussian's GauSS-MI uncertainty (mean -log P) and the proxy's uncertainty at its
 
 The online config (onboard*.yaml) supplies the keyframe rule, image downscale, GauSS-MI
 and proxy parameters and the planner, so the evaluation sees what the robot's planner saw.
+
+The splat's model.json decides how it is rendered: an antialiased splat is rendered
+antialiased; a 2DGS splat is refused (GauSS-MI's per-Gaussian reliability is defined for
+3D Gaussians, as the onboard planner uses them).
 """
 
 from __future__ import annotations
@@ -87,10 +91,14 @@ def proxy_eval(cfg: Config, run_dir: Path, splat_ply: Path, out_dir: Path, every
     import torch
 
     from gs_explore.core.gaussians import load_ply
-    from gs_explore.core.render import gsplat_render
+    from gs_explore.core.render import model_render_fn, read_model_spec
     from gs_explore.core.trainer import make_view
     from gs_explore.core.uncertainty import GaussMI, reliability
 
+    spec = read_model_spec(Path(splat_ply))
+    if spec.type != '3dgs':
+        raise ValueError(f'{splat_ply} is a {spec.type} splat (model.json): proxy-eval needs '
+                         'a 3DGS splat, since GauSS-MI and the onboard planner are 3DGS')
     out_dir = Path(out_dir)
     if (out_dir / 'DONE').is_file():
         log.info('%s already DONE; nothing to do', out_dir)
@@ -102,7 +110,7 @@ def proxy_eval(cfg: Config, run_dir: Path, splat_ply: Path, out_dir: Path, every
     t_start = time.monotonic()
 
     device = device or cfg.devices.train
-    render_fn = render_fn or gsplat_render
+    render_fn = model_render_fn(spec, render_fn)
     run = RunPackage(run_dir)
     params = load_ply(Path(splat_ply), device)
     sh_degree = int(round(math.sqrt(params['shN'].shape[1] + 1))) - 1

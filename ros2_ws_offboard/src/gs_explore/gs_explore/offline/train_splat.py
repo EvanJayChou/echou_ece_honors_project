@@ -5,6 +5,18 @@ coverage. Every `holdout_every`-th keyframe is kept out of training and rendered
 GLIM pose as a quality check (PSNR/SSIM, side-by-side images). Benchmark numbers come
 only from `retrain` with offline.yaml on NRP (design §7.3).
 
+Held-out metrics (metrics.json), each the mean over the held-out keyframes:
+  psnr_mean / ssim_mean            at the GLIM pose, raw colours (as before)
+  psnr_cc_mean / ssim_cc_mean      after fitting a 3x3 + bias colour transform to each
+                                   held-out image (metrics.fit_affine_color): the camera's
+                                   auto-exposure / white balance is not the model's to predict
+  psnr_pr_* / psnr_pr_cc_*         after test-time pose refinement (retrain.refine_pose,
+                                   Gaussians frozen; eval.pose_refine_iters > 0), raw and
+                                   colour-corrected
+`headline` names the one to compare (pose-refined + colour-corrected when refinement is
+on, else colour-corrected); every option-free splat gets the same treatment, so arms with
+and without train.pose_opt / train.appearance are scored alike.
+
 Long runs are resumable: a checkpoint is written every `checkpoint_every` iterations,
 and re-running the same command continues from it. Hitting the config's wall-clock limit
 exits with code 3 after the last checkpoint, so it can be continued later.
@@ -15,6 +27,7 @@ from __future__ import annotations
 import csv
 import json
 import logging
+import math
 import os
 import time
 from pathlib import Path
@@ -28,22 +41,14 @@ from gs_explore.core.config import Config
 from gs_explore.core.determinism import seed_everything
 from gs_explore.core.gaussians import save_ply
 from gs_explore.online.live import write_cameras
-from gs_explore.core.keyframes import KeyframeSelector, laplacian_variance, select_keyframes
-from gs_explore.core.metrics import psnr, ssim
-from gs_explore.core.render import RenderFn
+from gs_explore.core.keyframes import (KeyframeSelector, laplacian_variance, select_keyframes,
+                                       split_holdout)
+from gs_explore.core.metrics import fit_affine_color, psnr, ssim
+from gs_explore.core.render import RenderFn, write_model_spec
 from gs_explore.core.runpkg import RunPackage, _cv2
 from gs_explore.core.trainer import Trainer, views_from_package
 
 log = logging.getLogger(__name__)
-
-
-def split_holdout(keyframes: List[int], every: int):
-    """(train, test): every `every`-th keyframe is a test view (none if every <= 1)."""
-    if every <= 1:
-        return list(keyframes), []
-    test = keyframes[every - 1::every]
-    held = set(test)
-    return [k for k in keyframes if k not in held], test
 
 
 def train_splat(cfg: Config, run_dir: Path, out_dir: Path, seed: int = 0,
@@ -97,38 +102,100 @@ def train_splat(cfg: Config, run_dir: Path, out_dir: Path, seed: int = 0,
                      st.loss_mean, st.num_gaussians, st.iters / max(st.seconds, 1e-9))
 
     save_ply(trainer.params, out / 'point_cloud.ply')
-    write_cameras(trainer.views, out / 'cameras.json')
-    rows = _evaluate(trainer, run, test_idx, cfg, device, out / 'renders')
-    vals = lambda k: [r[k] for r in rows if np.isfinite(r[k])]  # noqa: E731
+    write_model_spec(trainer.spec, out / 'point_cloud.ply', cfg.model.sh_degree)
+    write_cameras(trainer.views, out / 'cameras.json', trainer.train_poses())
+    ev = cfg.eval
+    refine_iters = ev.pose_refine_iters if ev is not None else 0
+    test_views = views_from_package(run, test_idx, cfg, device)
+    rows = evaluate_heldout(trainer, test_idx, test_views, out / 'renders', refine_iters,
+                            ev.pose_refine_lr if ev is not None else 1e-3)
     metrics = {
         'run_id': run.run_id, 'seed': seed, 'config_sha256': cfg.sha256,
+        'model': {'type': trainer.spec.type, 'rasterize_mode': trainer.spec.rasterize_mode},
+        'pose_opt': cfg.train.pose_opt, 'appearance': cfg.train.appearance,
         'iters': trainer.step_count, 'num_gaussians': trainer.num_gaussians,
         'num_train_keyframes': len(train_idx), 'num_test_views': len(rows),
-        'psnr_mean': float(np.mean(vals('psnr'))) if rows else None,
-        'ssim_mean': float(np.mean(vals('ssim'))) if rows else None,
+        **summarize(rows, refine_iters),
+        'train_time_s': round(_logged_train_seconds(log_path), 1),
+        'peak_gpu_mem_mb': (round(torch.cuda.max_memory_allocated(torch.device(device)) / 2 ** 20)
+                            if torch.device(device).type == 'cuda' else None),
+        **trainer.correction_stats(),
         'per_view': rows,
-        'note': 'holdout from the same run, GLIM poses, no pose refinement: a sanity check, '
-                'not a benchmark metric',
+        'note': 'holdout from the same run, GLIM poses: a sanity check, not a benchmark metric. '
+                'peak_gpu_mem_mb is the PyTorch allocator in the last invocation only',
     }
+    if trainer.capped:
+        metrics['capped_gaussians'] = trainer.capped
     (out / 'metrics.json').write_text(json.dumps(metrics, indent=2))
     (out / 'config.resolved.yaml').write_text(yaml.safe_dump(cfg.to_dict(), sort_keys=False))
     (out / 'DONE').write_text('')
     return out
 
 
-@torch.no_grad()
-def _evaluate(trainer: Trainer, run: RunPackage, test_idx: List[int], cfg: Config, device,
-              render_dir: Path) -> List[dict]:
+def _logged_train_seconds(log_path: Path) -> float:
+    """Training seconds over all invocations (train_log.csv chunk_s), resumes included."""
+    with open(log_path, newline='') as fh:
+        return float(sum(float(r['chunk_s']) for r in csv.DictReader(fh)))
+
+
+METRIC_VARIANTS = ('', '_cc', '_pr', '_pr_cc')
+
+
+def evaluate_heldout(renderer, idx: List[int], views, render_dir: Path, refine_iters: int = 0,
+                     refine_lr: float = 1e-3, lpips=None) -> List[dict]:
+    """PSNR / SSIM of each held-out view: raw and colour-corrected, and with
+    refine_iters > 0 also after test-time pose refinement (and LPIPS of the raw render if
+    `lpips` is given). `renderer` has .render() and .params like a Trainer. Writes ground
+    truth | render [| refined + corrected] images."""
+    from gs_explore.offline.retrain import refine_pose
+
     rows = []
-    if not test_idx:
+    if not idx:
         return rows
-    render_dir.mkdir(exist_ok=True)
+    render_dir.mkdir(parents=True, exist_ok=True)
     cv2 = _cv2()
-    for i, v in zip(test_idx, views_from_package(run, test_idx, cfg, device)):
-        out, _, _ = trainer.render(v.viewmat[None], v.K[None], v.width, v.height)
-        img, gt = out[0, ..., :3].clamp(0, 1), v.rgb.float() / 255.0
-        rows.append({'frame_idx': i, 'psnr': psnr(img, gt), 'ssim': float(ssim(img, gt))})
-        pair = torch.cat([gt, img], dim=1).cpu().numpy()          # ground truth | render
+    for i, v in zip(idx, views):
+        gt = v.rgb.float() / 255.0
+        with torch.no_grad():
+            out, _, _ = renderer.render(v.viewmat[None], v.K[None], v.width, v.height)
+        img = out[0, ..., :3].clamp(0, 1)
+        row = {'frame_idx': i}
+        panels = [gt, img]
+
+        def score(suffix, im):
+            cc = fit_affine_color(im, gt)
+            row['psnr' + suffix], row['ssim' + suffix] = psnr(im, gt), float(ssim(im, gt))
+            row['psnr' + suffix + '_cc'] = psnr(cc, gt)
+            row['ssim' + suffix + '_cc'] = float(ssim(cc, gt))
+            return cc
+
+        score('', img)
+        if lpips is not None:
+            row['lpips'] = lpips(img, gt)
+        if refine_iters > 0:
+            T = refine_pose(renderer, v, refine_iters, refine_lr)
+            with torch.no_grad():
+                out, _, _ = renderer.render(torch.linalg.inv(T)[None], v.K[None], v.width, v.height)
+            panels.append(score('_pr', out[0, ..., :3].clamp(0, 1)))
+            d = torch.linalg.inv(v.T_world_cam) @ T
+            row['pose_delta_mm'] = float(d[:3, 3].norm()) * 1000
+            row['pose_delta_deg'] = math.degrees(math.acos(
+                max(-1.0, min(1.0, (float(torch.trace(d[:3, :3])) - 1) / 2))))
+        pair = torch.cat(panels, dim=1).cpu().numpy()      # truth | render [| refined + cc]
         cv2.imwrite(str(render_dir / f'{i:06d}.png'),
                     (pair[:, :, ::-1] * 255).round().astype(np.uint8))
+        rows.append(row)
     return rows
+
+
+def summarize(rows: List[dict], refine_iters: int) -> dict:
+    """Means of every metric variant present, and which one is the headline."""
+    out = {}
+    for suffix in METRIC_VARIANTS:
+        for m in ('psnr', 'ssim'):
+            vals = [r[m + suffix] for r in rows if m + suffix in r and np.isfinite(r[m + suffix])]
+            if vals or suffix in ('', '_cc'):
+                out[f'{m}{suffix}_mean'] = float(np.mean(vals)) if vals else None
+    out['pose_refine_iters'] = refine_iters
+    out['headline'] = 'psnr_pr_cc_mean' if refine_iters > 0 else 'psnr_cc_mean'
+    return out

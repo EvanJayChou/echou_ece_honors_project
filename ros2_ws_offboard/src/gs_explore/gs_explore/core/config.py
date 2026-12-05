@@ -72,6 +72,12 @@ class InitCfg:
 
 @dataclass
 class ModelCfg:
+    # 3dgs: gsplat.rasterization. 2dgs: gsplat.rasterization_2dgs (flat surfels, normal and
+    # distortion losses, DefaultStrategy; offline only). Recorded in model.json next to the PLY.
+    type: str = '3dgs'
+    # classic | antialiased (gsplat's rasterize_mode, Mip-Splatting's 2D filter; 3dgs only).
+    # A splat is rendered with the mode it was trained with (model.json), everywhere.
+    rasterize_mode: str = 'classic'
     sh_degree: int = 0
     init: InitCfg = field(default_factory=InitCfg)
     max_gaussians: int = 1_000_000
@@ -107,6 +113,11 @@ class LrCfg:
 class LossCfg:
     lambda_dssim: float = 0.2
     lambda_depth: float = 0.0
+    # 2DGS only (ignored for 3dgs); defaults from gsplat v1.5.3 examples/simple_trainer_2dgs.py.
+    lambda_normal: float = 0.05          # rendered normal vs normal of the rendered depth
+    normal_start_iter: int = 7000
+    lambda_dist: float = 0.01            # depth distortion (surfels along a ray concentrate)
+    dist_start_iter: int = 3000
 
 
 @dataclass
@@ -126,6 +137,18 @@ class TrainCfg:
     sh_degree_interval: int = 1000
     packed: bool = False
     deterministic: bool = True
+    # Offline only. A learnable SE(3) correction per training keyframe (gsplat
+    # simple_trainer's CameraOptModule: Adam, lr decayed to 0.01x, weight decay as regularizer).
+    pose_opt: bool = False
+    pose_opt_lr: float = 1e-5
+    pose_opt_reg: float = 1e-6
+    # Offline only. none | affine: a learnable 3x3 + bias colour transform per training
+    # keyframe applied to the render in the loss (exposure / white balance), never at test
+    # time. Optimized like gsplat's bilateral grid (a 1x1x1 grid is exactly this transform:
+    # lr warm-up over 1000 steps, then decay to 0.01x); appearance_reg pulls it to identity.
+    appearance: str = 'none'
+    appearance_lr: float = 2e-3
+    appearance_reg: float = 0.01
     loss: LossCfg = field(default_factory=LossCfg)
     lr: LrCfg = field(default_factory=LrCfg)
 
@@ -420,6 +443,7 @@ def _validate(cfg: Config) -> None:
         raise ConfigError("train.scene_scale must be 'auto' or a number")
     if cfg.strategy.type not in ('mcmc', 'default', 'none'):
         raise ConfigError("strategy.type must be 'mcmc', 'default' or 'none'")
+    _validate_quality_options(cfg)
     if cfg.model.sh_degree < 0 or cfg.model.sh_degree > 4:
         raise ConfigError('model.sh_degree must be in 0..4')
     if cfg.camera.image_downscale < 1:
@@ -452,6 +476,46 @@ def _validate(cfg: Config) -> None:
             raise ConfigError('eval.coverage.room_bounds must have 6 numbers')
     if cfg.export is not None and cfg.export.rgb_format not in ('png', 'jpg'):
         raise ConfigError("export.rgb_format must be 'png' or 'jpg'")
+
+
+def _validate_quality_options(cfg: Config) -> None:
+    """model.type / rasterize_mode, train.pose_opt / appearance: offline-only splat options."""
+    m, t = cfg.model, cfg.train
+    if m.type not in ('3dgs', '2dgs'):
+        raise ConfigError("model.type must be '3dgs' or '2dgs'")
+    if m.rasterize_mode not in ('classic', 'antialiased'):
+        raise ConfigError("model.rasterize_mode must be 'classic' or 'antialiased'")
+    if t.appearance not in ('none', 'affine'):
+        raise ConfigError("train.appearance must be 'none' or 'affine'")
+    for where, v in (('train.pose_opt_lr', t.pose_opt_lr), ('train.pose_opt_reg', t.pose_opt_reg),
+                     ('train.appearance_lr', t.appearance_lr),
+                     ('train.appearance_reg', t.appearance_reg),
+                     ('train.loss.lambda_normal', t.loss.lambda_normal),
+                     ('train.loss.lambda_dist', t.loss.lambda_dist)):
+        if v < 0:
+            raise ConfigError(f'{where} must be >= 0')
+    if cfg.mode == 'online':
+        # GauSS-MI (core/uncertainty.py), the planner and the live mapper are 3DGS, classic
+        # rasterization, fixed keyframe poses and raw colours.
+        for where, v, ok in (('model.type', m.type, '3dgs'),
+                             ('model.rasterize_mode', m.rasterize_mode, 'classic'),
+                             ('train.pose_opt', t.pose_opt, False),
+                             ('train.appearance', t.appearance, 'none')):
+            if v != ok:
+                raise ConfigError(f'{where}: {v!r} is offline-only (online mode needs {ok!r})')
+    if m.type == '2dgs':
+        if m.rasterize_mode != 'classic':
+            raise ConfigError('model.rasterize_mode antialiased is 3dgs only '
+                              '(gsplat.rasterization_2dgs has no rasterize_mode)')
+        if cfg.strategy.type == 'mcmc':
+            raise ConfigError("model.type 2dgs needs strategy.type 'default' (as gsplat's "
+                              "simple_trainer_2dgs.py): MCMC's relocation and noise assume 3D Gaussians")
+        key = cfg.strategy.params.get('key_for_gradient', 'gradient_2dgs')
+        if key != 'gradient_2dgs':
+            raise ConfigError("model.type 2dgs: strategy.params.key_for_gradient must be "
+                              "'gradient_2dgs' (or omitted)")
+    elif cfg.strategy.params.get('key_for_gradient', 'means2d') != 'means2d':
+        raise ConfigError("strategy.params.key_for_gradient 'gradient_2dgs' needs model.type 2dgs")
 
 
 def load_config(path: Union[str, Path], expect_mode: Optional[str] = None) -> Config:

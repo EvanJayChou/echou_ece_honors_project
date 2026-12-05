@@ -4,6 +4,19 @@ offline retrains; only the config differs.
 Conventions follow gsplat's examples/simple_trainer.py (v1.5): one Adam per parameter,
 means learning rate scaled by the scene size, strategy pre/post-backward hooks, SH
 degree raised every `sh_degree_interval` steps.
+
+Offline-only options (config.py rejects them online), all off by default:
+  model.type 2dgs           gsplat.rasterization_2dgs with the normal-consistency and
+                            distortion losses and DefaultStrategy(key_for_gradient=
+                            'gradient_2dgs'), as examples/simple_trainer_2dgs.py
+  model.rasterize_mode      'antialiased' is passed to gsplat.rasterization
+  train.pose_opt            per-keyframe SE(3) correction, as simple_trainer's
+                            CameraOptModule (9-D: translation + 6D rotation, zero init,
+                            right-multiplied onto camera-to-world; Adam with weight decay,
+                            lr decayed to 0.01x)
+  train.appearance affine   per-keyframe 3x3 + bias colour transform on the render (loss
+                            only), optimized like a 1x1x1 bilateral grid from
+                            examples/lib_bilagrid.py, with an L2 pull to identity
 """
 
 from __future__ import annotations
@@ -21,10 +34,10 @@ import torch
 from gs_explore.core.config import Config, ConfigError
 from gs_explore.core.gaussians import (_empty, activated, append_gaussians,
                                        backproject_rgbd, make_gaussians, remove_gaussians,
-                                       to_parameters)
+                                       surfel_quats, to_parameters)
 from gs_explore.core.geometry import drop_depth_edges, invert_pose
 from gs_explore.core.metrics import ssim
-from gs_explore.core.render import RenderFn, gsplat_render
+from gs_explore.core.render import ModelSpec, RenderFn, model_render_fn
 from gs_explore.core.runpkg import Intrinsics, resize_image
 
 
@@ -103,7 +116,49 @@ def _make_strategy(cfg: Config):
         raise ConfigError(f'strategy.params: unknown {unknown} for {cls.__name__}; valid: {sorted(valid)}')
     if s.type == 'mcmc' and s.params.get('cap_max', 1_000_000) > cfg.model.max_gaussians:
         raise ConfigError('strategy.params.cap_max must be <= model.max_gaussians')
-    return cls(**s.params)
+    params = dict(s.params)
+    if cfg.model.type == '2dgs':                 # densify on the 2DGS gradient (gsplat example)
+        params['key_for_gradient'] = 'gradient_2dgs'
+    return cls(**params)
+
+
+def rotation_6d_to_matrix(d6: torch.Tensor) -> torch.Tensor:
+    """Zhou et al. 6D rotation -> matrix (Gram-Schmidt), as gsplat examples/utils.py."""
+    a1, a2 = d6[..., :3], d6[..., 3:]
+    b1 = torch.nn.functional.normalize(a1, dim=-1)
+    b2 = a2 - (b1 * a2).sum(-1, keepdim=True) * b1
+    b2 = torch.nn.functional.normalize(b2, dim=-1)
+    b3 = torch.cross(b1, b2, dim=-1)
+    return torch.stack((b1, b2, b3), dim=-2)
+
+
+_IDENTITY_6D = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+
+
+def pose_correction(deltas: torch.Tensor) -> torch.Tensor:
+    """(..., 9) [dx(3), drot(6)] -> (..., 4, 4), applied as T_world_cam @ correction
+    (gsplat examples/utils.py CameraOptModule.forward)."""
+    ident = torch.tensor(_IDENTITY_6D, dtype=deltas.dtype, device=deltas.device)
+    rot = rotation_6d_to_matrix(deltas[..., 3:] + ident)
+    T = torch.eye(4, dtype=deltas.dtype, device=deltas.device).repeat(*deltas.shape[:-1], 1, 1)
+    T[..., :3, :3] = rot
+    T[..., :3, 3] = deltas[..., :3]
+    return T
+
+
+def rigid_inverse(T: torch.Tensor) -> torch.Tensor:
+    R, t = T[..., :3, :3], T[..., :3, 3:]
+    Rt = R.transpose(-1, -2)
+    out = torch.eye(4, dtype=T.dtype, device=T.device).repeat(*T.shape[:-2], 1, 1)
+    out[..., :3, :3] = Rt
+    out[..., :3, 3:] = -Rt @ t
+    return out
+
+
+def apply_affine_color(rgb: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
+    """rgb (..., 3) through the colour transform (I + delta[:, :3]) rgb + delta[:, 3]."""
+    A = torch.eye(3, dtype=rgb.dtype, device=rgb.device) + delta[:, :3]
+    return rgb @ A.T + delta[:, 3]
 
 
 class Trainer:
@@ -111,7 +166,9 @@ class Trainer:
                  total_iters: Optional[int] = None, generator: Optional[torch.Generator] = None):
         self.cfg = cfg
         self.device = torch.device(device)
-        self.render_fn = render_fn or gsplat_render
+        self.spec = ModelSpec.from_cfg(cfg)
+        # render_fn: the model type's rasterizer (rasterization / rasterization_2dgs), or None
+        self.render_fn = model_render_fn(self.spec, render_fn)
         self.total_iters = total_iters          # lr decay horizon; None = constant lr
         self.gen = generator if generator is not None else torch.Generator().manual_seed(cfg.seed)
         self.params = to_parameters(_empty(cfg.model.sh_degree, self.device), self.device)
@@ -124,6 +181,11 @@ class Trainer:
                                              else float(cfg.train.scene_scale))
         self._perm: List[int] = []
         self.seed_stats = {'seeded': 0, 'masked_out': 0, 'pruned': 0, 'dropped_at_cap': 0}
+        self.capped = 0                      # removed by _enforce_cap (2DGS)
+        # per-training-view corrections (train.pose_opt, train.appearance), row i = views[i]
+        self.pose_deltas: Optional[torch.nn.Parameter] = None      # (V, 9)
+        self.color_deltas: Optional[torch.nn.Parameter] = None     # (V, 3, 4)
+        self.view_optimizers: Dict[str, torch.optim.Optimizer] = {}
 
     # ── data ──
     @property
@@ -145,6 +207,11 @@ class Trainer:
                 v.depth_np = drop_depth_edges(v.depth_np, c.depth_edge_rel)
                 v.depth = torch.as_tensor(v.depth_np, dtype=torch.float32, device=self.device)
         self.views.extend(views)
+        t = self.cfg.train
+        if t.pose_opt:
+            self._extend_view_param('pose', 9, t.pose_opt_lr, t.pose_opt_reg)
+        if t.appearance == 'affine':
+            self._extend_view_param('color', (3, 4), t.appearance_lr, 0.0)
         if self.scene_scale is None:
             centers = np.stack([v.T_np[:3, 3] for v in self.views])
             spread = np.linalg.norm(centers - centers.mean(0), axis=1).max()
@@ -153,9 +220,11 @@ class Trainer:
         added = 0
         for v in views:
             mask = self._seed_mask(v)
-            pts, cols, rads = backproject_rgbd(v.rgb_np, v.depth_np, v.K_np, v.T_np,
-                                               m.init.pixel_stride, c.depth_min_m, c.depth_max_m,
-                                               mask)
+            pts, cols, rads, pix = backproject_rgbd(v.rgb_np, v.depth_np, v.K_np, v.T_np,
+                                                    m.init.pixel_stride, c.depth_min_m,
+                                                    c.depth_max_m, mask, return_pixels=True)
+            quats = (surfel_quats(v.depth_np, v.K_np, v.T_np, *pix)
+                     if self.spec.type == '2dgs' else None)
             if mask is not None:          # sample grid of backproject_depth
                 st = m.init.pixel_stride
                 self.seed_stats['masked_out'] += int((~mask[st // 2::st, st // 2::st]).sum())
@@ -166,7 +235,9 @@ class Trainer:
                 self.seed_stats['dropped_at_cap'] += len(pts) - max(room, 0)
                 keep = torch.randperm(len(pts), generator=self.gen)[:max(room, 0)].sort().values.numpy()
                 pts, cols, rads = pts[keep], cols[keep], rads[keep]
-            new = make_gaussians(pts, cols, rads, m.sh_degree, m.init.opacity, self.device)
+                quats = None if quats is None else quats[keep]
+            new = make_gaussians(pts, cols, rads, m.sh_degree, m.init.opacity, self.device,
+                                 quats=quats)
             if not self.optimizers:
                 self.params = to_parameters(new, self.device)
                 self._init_optimizers()
@@ -212,7 +283,12 @@ class Trainer:
         s = self.params['scales']
         if s.shape[0] == 0 or (m.max_scale_m is None and m.max_anisotropy is None):
             return
-        if m.max_anisotropy is not None:
+        if m.max_anisotropy is not None and self.spec.type == '2dgs':
+            # surfels: only the two in-plane axes are rendered; longest <= k x shorter
+            s2 = s.data[:, :2]
+            lo = s2.min(dim=1).values
+            s.data[:, :2] = torch.minimum(s2, (lo + math.log(m.max_anisotropy))[:, None])
+        elif m.max_anisotropy is not None:
             mid = s.data.median(dim=1).values
             s.data.copy_(torch.minimum(s.data, (mid + math.log(m.max_anisotropy))[:, None]))
         if m.max_scale_m is not None:
@@ -234,6 +310,98 @@ class Trainer:
             else:
                 self.strategy_state = self.strategy.initialize_state()
 
+    # ── per-view corrections (offline: train.pose_opt, train.appearance) ──
+    def _extend_view_param(self, name: str, shape, lr: float, weight_decay: float) -> None:
+        """Grow `<name>_deltas` to one row per view; new rows are zero (= identity) and the
+        Adam moments of existing rows are kept, as append_gaussians does."""
+        attr = f'{name}_deltas'
+        old = getattr(self, attr)
+        n_old = 0 if old is None else old.shape[0]
+        n_new = len(self.views) - n_old
+        if n_new <= 0:
+            return
+        shape = tuple(shape) if isinstance(shape, (tuple, list)) else (shape,)
+        zeros = torch.zeros((n_new, *shape), device=self.device)
+        p = torch.nn.Parameter(zeros if old is None else torch.cat([old.data, zeros]))
+        opt = self.view_optimizers.get(name)
+        if opt is None:
+            # pose: simple_trainer's Adam (default eps, weight decay = pose_opt_reg);
+            # color: the bilateral grid's Adam (eps 1e-15)
+            eps = 1e-8 if name == 'pose' else 1e-15
+            self.view_optimizers[name] = torch.optim.Adam([p], lr=lr, eps=eps,
+                                                          weight_decay=weight_decay)
+        else:
+            state = opt.state.pop(old, {})
+            for key, v in list(state.items()):
+                if key != 'step' and torch.is_tensor(v) and v.dim() > 0 and v.shape[0] == n_old:
+                    state[key] = torch.cat([v, torch.zeros((n_new, *v.shape[1:]),
+                                                           device=v.device, dtype=v.dtype)])
+            opt.param_groups[0]['params'] = [p]
+            if state:
+                opt.state[p] = state
+        setattr(self, attr, p)
+
+    def _set_view_lrs(self) -> None:
+        """gsplat's schedules: pose lr decays to 0.01x over the run (ExponentialLR); the
+        colour transform warms up linearly from 0.01x over 1000 steps, then decays the same
+        way (the bilateral grid's LinearLR + ExponentialLR)."""
+        if not self.view_optimizers:
+            return
+        t, s = self.cfg.train, self.step_count
+        decay = 0.01 ** min(s / self.total_iters, 1.0) if self.total_iters else 1.0
+        if 'pose' in self.view_optimizers:
+            self.view_optimizers['pose'].param_groups[0]['lr'] = t.pose_opt_lr * decay
+        if 'color' in self.view_optimizers:
+            warm = 0.01 + 0.99 * min(s, 1000) / 1000
+            self.view_optimizers['color'].param_groups[0]['lr'] = t.appearance_lr * warm * decay
+
+    def _train_viewmat(self, i: int, v: TrainView) -> torch.Tensor:
+        if self.pose_deltas is None:
+            return v.viewmat
+        return rigid_inverse(v.T_world_cam @ pose_correction(self.pose_deltas[i]))
+
+    @torch.no_grad()
+    def train_poses(self) -> List[np.ndarray]:
+        """T_world_cam of every training view, including its learned correction."""
+        if self.pose_deltas is None:
+            return [v.T_np for v in self.views]
+        C = pose_correction(self.pose_deltas.detach().double()).cpu().numpy()
+        return [v.T_np @ C[i] for i, v in enumerate(self.views)]
+
+    @torch.no_grad()
+    def correction_stats(self) -> dict:
+        """Size of the learned per-view corrections (empty if neither option is on)."""
+        out = {}
+        if self.pose_deltas is not None:
+            C = pose_correction(self.pose_deltas.detach().double())
+            dt = C[:, :3, 3].norm(dim=-1) * 1000
+            cos = ((C[:, 0, 0] + C[:, 1, 1] + C[:, 2, 2] - 1) / 2).clamp(-1, 1)
+            dr = torch.rad2deg(torch.arccos(cos))
+            out['pose_correction'] = {'trans_mm_mean': float(dt.mean()), 'trans_mm_max': float(dt.max()),
+                                      'rot_deg_mean': float(dr.mean()), 'rot_deg_max': float(dr.max())}
+        if self.color_deltas is not None:
+            d = self.color_deltas.detach()
+            gains = (torch.eye(3, device=d.device) + d[:, :, :3]).diagonal(dim1=-2, dim2=-1)
+            out['color_correction'] = {
+                'gain_min': float(gains.min()), 'gain_max': float(gains.max()),
+                'bias_abs_max': float(d[:, :, 3].abs().max()),
+                'offdiag_abs_max': float((d[:, :, :3] - torch.diag_embed(
+                    d[:, :, :3].diagonal(dim1=-2, dim2=-1))).abs().max())}
+        return out
+
+    @torch.no_grad()
+    def _enforce_cap(self) -> None:
+        """DefaultStrategy (2DGS) has no cap: drop the faintest Gaussians beyond
+        model.max_gaussians after each densification, so memory stays bounded."""
+        excess = self.num_gaussians - self.cfg.model.max_gaussians
+        if excess <= 0:
+            return
+        op = torch.sigmoid(self.params['opacities'])
+        keep = torch.ones(self.num_gaussians, dtype=torch.bool, device=op.device)
+        keep[torch.argsort(op)[:excess]] = False
+        remove_gaussians(self.params, self.optimizers, keep, self.strategy_state)
+        self.capped += excess
+
     # ── training ──
     def _means_lr(self) -> float:
         lr = self.cfg.train.lr
@@ -242,18 +410,16 @@ class Trainer:
             return base
         return base * lr.means_final_factor ** min(self.step_count / self.total_iters, 1.0)
 
-    def _sample_view(self) -> TrainView:
+    def _sample_index(self) -> int:
         n = len(self.views)
         w = self.cfg.train.window
         if w is None:
             if not self._perm:
                 self._perm = torch.randperm(n, generator=self.gen).tolist()
-            return self.views[self._perm.pop()]
+            return self._perm.pop()
         if torch.rand(1, generator=self.gen).item() < w.random_fraction or n <= w.recent_keyframes:
-            i = int(torch.randint(n, (1,), generator=self.gen).item())
-        else:
-            i = n - 1 - int(torch.randint(w.recent_keyframes, (1,), generator=self.gen).item())
-        return self.views[i]
+            return int(torch.randint(n, (1,), generator=self.gen).item())
+        return n - 1 - int(torch.randint(w.recent_keyframes, (1,), generator=self.gen).item())
 
     def render(self, viewmats: torch.Tensor, Ks: torch.Tensor, width: int, height: int,
                sh_degree: Optional[int] = None, render_mode: str = 'RGB', params=None,
@@ -269,16 +435,25 @@ class Trainer:
             width=width, height=height, sh_degree=sh_degree if use_sh else None,
             render_mode=render_mode, packed=self.cfg.train.packed, **kw)
 
-    def _loss(self, v: TrainView):
+    def _loss(self, i: int, v: TrainView):
         t, mcfg = self.cfg.train, self.cfg.model
         sh_deg = min(self.step_count // t.sh_degree_interval, mcfg.sh_degree)
         need_depth = t.loss.lambda_depth > 0
         absgrad = bool(getattr(self.strategy, 'absgrad', False))
-        renders, _, info = self.render(v.viewmat[None], v.K[None], v.width, v.height,
-                                       sh_degree=sh_deg,
-                                       render_mode='RGB+ED' if need_depth else 'RGB',
-                                       absgrad=absgrad)
+        kw = {}
+        if self.spec.type == '2dgs':
+            # simple_trainer_2dgs.py: depth is always rendered (normals from depth)
+            mode = 'RGB+ED' if need_depth else 'RGB+D'
+            if t.loss.lambda_dist > 0:
+                kw['distloss'] = True
+        else:
+            mode = 'RGB+ED' if need_depth else 'RGB'
+        renders, alphas, info = self.render(self._train_viewmat(i, v)[None], v.K[None],
+                                            v.width, v.height, sh_degree=sh_deg,
+                                            render_mode=mode, absgrad=absgrad, **kw)
         rgb = renders[0, ..., :3]
+        if self.color_deltas is not None:
+            rgb = apply_affine_color(rgb, self.color_deltas[i])
         gt = v.rgb.float() / 255.0
         l1 = (rgb - gt).abs().mean()
         loss = (1 - t.loss.lambda_dssim) * l1 + t.loss.lambda_dssim * (1 - ssim(rgb, gt))
@@ -286,11 +461,28 @@ class Trainer:
             valid = v.depth > 0
             if valid.any():
                 loss = loss + t.loss.lambda_depth * (renders[0, ..., 3] - v.depth)[valid].abs().mean()
+        if self.spec.type == '2dgs':
+            loss = loss + self._2dgs_regularizers(alphas, info)
+        if self.color_deltas is not None and t.appearance_reg > 0:
+            loss = loss + t.appearance_reg * self.color_deltas[i].pow(2).mean()
         if self.cfg.strategy.type == 'mcmc':
             s = self.cfg.strategy
             loss = (loss + s.opacity_reg * torch.sigmoid(self.params['opacities']).mean()
                     + s.scale_reg * torch.exp(self.params['scales']).mean())
         return loss, info
+
+    def _2dgs_regularizers(self, alphas: torch.Tensor, info: dict) -> torch.Tensor:
+        """Normal consistency and distortion, as gsplat's simple_trainer_2dgs.py (each off
+        until its start step)."""
+        lc = self.cfg.train.loss
+        out = alphas.new_zeros(())
+        if lc.lambda_normal > 0 and self.step_count > lc.normal_start_iter:
+            n = info['2dgs_normals'].reshape(-1, 3)
+            nd = info['2dgs_normals_from_depth'].reshape(-1, 3) * alphas.detach().reshape(-1, 1)
+            out = out + lc.lambda_normal * (1 - (n * nd).sum(-1)).mean()
+        if lc.lambda_dist > 0 and self.step_count > lc.dist_start_iter:
+            out = out + lc.lambda_dist * info['2dgs_distort'].mean()
+        return out
 
     def step(self, n: int, time_limit_s: Optional[float] = None,
              raise_on_timeout: bool = False) -> StepStats:
@@ -306,8 +498,9 @@ class Trainer:
                                           f'{stats.iters} of {n} iterations')
                 stats.hit_time_limit = True
                 break
-            v = self._sample_view()
-            loss, info = self._loss(v)
+            i = self._sample_index()
+            self._set_view_lrs()
+            loss, info = self._loss(i, self.views[i])
             if self.cfg.strategy.type == 'default':
                 self.strategy.step_pre_backward(self.params, self.optimizers,
                                                 self.strategy_state, self.step_count, info)
@@ -315,11 +508,16 @@ class Trainer:
             for opt in self.optimizers.values():
                 opt.step()
                 opt.zero_grad(set_to_none=True)
+            for opt in self.view_optimizers.values():
+                opt.step()
+                opt.zero_grad(set_to_none=True)
             means_lr = self._means_lr()
             self.optimizers['means'].param_groups[0]['lr'] = means_lr
             if self.cfg.strategy.type == 'default':
                 self.strategy.step_post_backward(self.params, self.optimizers, self.strategy_state,
                                                  self.step_count, info, packed=self.cfg.train.packed)
+                if self.spec.type == '2dgs':
+                    self._enforce_cap()
             elif self.cfg.strategy.type == 'mcmc':
                 self.strategy.step_post_backward(self.params, self.optimizers, self.strategy_state,
                                                  self.step_count, info, lr=means_lr)
@@ -343,6 +541,10 @@ class Trainer:
             'gen_state': self.gen.get_state(),
             'perm': list(self._perm),            # rest of the current epoch's view order
             'config_sha256': self.cfg.sha256,
+            'view_params': {k: getattr(self, f'{k}_deltas').detach().cpu()
+                            for k in self.view_optimizers},
+            'view_optimizers': {k: o.state_dict() for k, o in self.view_optimizers.items()},
+            'capped': self.capped,
         }, path)
 
     def load_checkpoint(self, path: Path) -> None:
@@ -358,3 +560,15 @@ class Trainer:
         self.step_count = ck['step_count']
         self.gen.set_state(ck['gen_state'])
         self._perm = list(ck['perm'])
+        self.capped = ck.get('capped', 0)
+        saved = ck.get('view_params', {})
+        if set(saved) != set(self.view_optimizers):
+            raise ValueError(f'{path}: per-view parameters {sorted(saved)} != {sorted(self.view_optimizers)}')
+        for k, data in saved.items():
+            p = getattr(self, f'{k}_deltas')
+            if p.shape != data.shape:
+                raise ValueError(f'{path}: {k} corrections for {data.shape[0]} views, '
+                                 f'have {p.shape[0]}')
+            with torch.no_grad():
+                p.copy_(data.to(p.device))
+            self.view_optimizers[k].load_state_dict(ck['view_optimizers'][k])

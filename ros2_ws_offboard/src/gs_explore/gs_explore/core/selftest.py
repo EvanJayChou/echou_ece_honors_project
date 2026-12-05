@@ -6,6 +6,10 @@ cameras on a circle; then a fresh model is seeded from those depth maps and trai
 through the real Trainer with the config's strategy (MCMC/default densification run on
 the GPU too). Passes if the loss drops by half and PSNR on the training views reaches a
 floor. Prints iterations per second and peak GPU memory, which size the real budgets.
+
+The config's model and training options run as configured (model.type 2dgs,
+rasterize_mode antialiased, train.pose_opt, train.appearance); the synthetic ground truth
+is always rendered with 3DGS (classic), whatever is being trained.
 """
 
 from __future__ import annotations
@@ -49,8 +53,12 @@ def _camera(i: int, n: int) -> np.ndarray:
 
 def run_selftest(cfg: Config, device: str, iters: int = 500, n_views: int = 12,
                  width: int = 160, height: int = 120, render_fn: Optional[RenderFn] = None,
-                 psnr_floor: float = 18.0, n_gaussians: int = 60_000) -> dict:
-    render_fn = render_fn or gsplat_render
+                 psnr_floor: float = 18.0, n_gaussians: int = 60_000,
+                 gt_render_fn: Optional[RenderFn] = None) -> dict:
+    """render_fn: the config's model type's rasterizer for training (None = gsplat's);
+    gt_render_fn: a 3DGS rasterizer for the ground truth (None = render_fn for a 3dgs
+    config, else gsplat.rasterization)."""
+    gt_render = gt_render_fn or (render_fn if cfg.model.type == '3dgs' else None) or gsplat_render
     dev = torch.device(device)
     rng = np.random.default_rng(0)
     pts, cols = _room_gaussians(n_gaussians, rng)
@@ -67,7 +75,7 @@ def run_selftest(cfg: Config, device: str, iters: int = 500, n_views: int = 12,
         for i in range(n_views):
             T = _camera(i, n_views)
             vm = torch.tensor(invert_pose(T), dtype=torch.float32, device=dev)[None]
-            out, _, _ = render_fn(**gt, viewmats=vm, Ks=K[None], width=width, height=height,
+            out, _, _ = gt_render(**gt, viewmats=vm, Ks=K[None], width=width, height=height,
                                   sh_degree=None, render_mode='RGB+ED', packed=False)
             rgb = (out[0, ..., :3].clamp(0, 1) * 255).round().byte().cpu().numpy()
             depth = out[0, ..., 3].float().cpu().numpy()
@@ -96,7 +104,9 @@ def run_selftest(cfg: Config, device: str, iters: int = 500, n_views: int = 12,
     result = {
         'device': torch.cuda.get_device_name(dev) if dev.type == 'cuda' else str(dev),
         'torch': torch.__version__, 'cuda': torch.version.cuda,
-        'strategy': cfg.strategy.type, 'resolution': f'{width}x{height}',
+        'strategy': cfg.strategy.type, 'model': cfg.model.type,
+        'rasterize_mode': cfg.model.rasterize_mode, 'pose_opt': cfg.train.pose_opt,
+        'appearance': cfg.train.appearance, 'resolution': f'{width}x{height}',
         'iters': trainer.step_count, 'iters_per_s': rest / secs,
         'num_gaussians': trainer.num_gaussians,
         'peak_gpu_mem_mb': (torch.cuda.max_memory_allocated(dev) / 2 ** 20

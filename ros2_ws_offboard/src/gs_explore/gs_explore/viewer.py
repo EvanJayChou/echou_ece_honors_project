@@ -10,6 +10,10 @@ Modes: RGB, depth (near blue, far red) and opacity (white = solid, black = empty
 where the map has coverage). "Min opacity" hides faint Gaussians (floaters). --watch
 reloads the file when it changes, e.g. map_latest.ply during a live run.
 
+A model.json next to the .ply (written by `train`, `retrain` and `eval-splat`) says how
+the splat was trained (3dgs | 2dgs, classic | antialiased rasterization); the viewer
+renders it the same way. Without one, it is a 3DGS splat rendered classic.
+
 "Go to keyframe" (when cameras.json sits next to the .ply, as the live mapper and
 `train` write it) puts the view exactly where the rover's camera was. A splat is only
 expected to look right near the views it was trained on; far from them (e.g. from
@@ -103,28 +107,32 @@ class SplatView:
     """A loaded splat and a render(camera) -> uint8 image function. No viser in here."""
 
     def __init__(self, ply, device: str = 'cuda:0', render_fn=None):
+        """render_fn replaces gsplat's rasterizer for the splat's model type (tests)."""
         import torch
-
-        from gs_explore.core.render import gsplat_render
 
         self.torch = torch
         self.device = torch.device(device)
-        self.render_fn = render_fn or gsplat_render
+        self._raster = render_fn
         self.lock = threading.Lock()
         self.load(ply)
 
     def load(self, ply) -> None:
         from gs_explore.core.gaussians import activated, load_ply
+        from gs_explore.core.render import model_render_fn, read_model_spec
 
         ply = Path(ply)
         mtime = ply.stat().st_mtime
+        spec = read_model_spec(ply)
         with self.torch.no_grad():
             a = {k: v.detach() for k, v in activated(load_ply(ply, self.device)).items()}
         deg = int(round(math.sqrt(a['colors'].shape[1]))) - 1
         cams = load_cameras(ply)
+        fn = model_render_fn(spec, self._raster)
         with self.lock:
             self.a, self.sh_degree, self.ply, self.mtime, self.cameras = a, deg, ply, mtime, cams
-        log.info('loaded %s: %d Gaussians, SH degree %d', ply, self.num_gaussians, deg)
+            self.spec, self.render_fn = spec, fn
+        log.info('loaded %s: %d Gaussians, SH degree %d, %s / %s', ply, self.num_gaussians, deg,
+                 spec.type, spec.rasterize_mode)
 
     def changed_on_disk(self) -> bool:
         try:
@@ -149,7 +157,7 @@ class SplatView:
         """uint8 (height, width, 3). T_world_cam: OpenCV camera (x right, y down, z forward)."""
         torch = self.torch
         with self.lock:
-            a, deg = self.a, self.sh_degree
+            a, deg, render_fn = self.a, self.sh_degree, self.render_fn
         if min_opacity > 0:
             keep = a['opacities'] >= min_opacity
             a = {k: v[keep] for k, v in a.items()}
@@ -158,7 +166,7 @@ class SplatView:
         viewmat = torch.as_tensor(np.linalg.inv(T_world_cam), dtype=torch.float32, device=self.device)
         K = torch.as_tensor(pinhole_K(fov_y, width, height), dtype=torch.float32, device=self.device)
         with torch.no_grad():
-            out, alpha, _ = self.render_fn(
+            out, alpha, _ = render_fn(
                 means=a['means'], quats=a['quats'], scales=a['scales'], opacities=a['opacities'],
                 colors=a['colors'], viewmats=viewmat[None], Ks=K[None], width=width, height=height,
                 sh_degree=deg, render_mode='RGB+ED' if mode == 'Depth' else 'RGB')
@@ -292,6 +300,7 @@ def serve(ply, host: str = '0.0.0.0', port: int = 8080, device: str = 'cuda:0',
                 last_info = now
                 gui_info.content = (f'**{view.num_gaussians:,} Gaussians**, SH degree {view.sh_degree}, '
                                     f'{len(view.cameras)} keyframes  \n'
+                                    f'{view.spec.type.upper()}, {view.spec.rasterize_mode}  \n'
                                     f'`{view.ply.name}`  \nlast frame {last_size[0]}x{last_size[1]} '
                                     f'in {last_ms:.0f} ms' + ('  \nwatching for changes' if watch else ''))
             with lock:

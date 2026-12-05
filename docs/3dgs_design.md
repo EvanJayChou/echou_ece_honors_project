@@ -58,7 +58,7 @@ ros2_ws_offboard/                        # name kept; the package now runs on bo
         keyframes.py                     # the ONE keyframe rule (all arms, onboard and offline)
         occupancy.py                     # 2D grid from depth, inflation, path distances
         gaussians.py                     # parameters, RGB-D init, appending, 3DGS-format PLY
-        render.py                        # the injectable render function (gsplat by default)
+        render.py                        # the injectable render function (gsplat by default); model.json (§6.4)
         trainer.py                       # Trainer.step(n): the ONE training loop; checkpoints
         uncertainty.py                   # GauSS-MI reliability update + view information (§4.6)
         proxy.py                         # view-count proxy: no torch, no GPU (§4.7)
@@ -78,9 +78,9 @@ ros2_ws_offboard/                        # name kept; the package now runs on bo
         retrain.py                       # run package -> model + metrics
         proxy_eval.py                    # proxy vs GauSS-MI on the finished splat (§4.7)
         store.py, batch.py               # S3 / directory store; the three NRP stages (§6.2)
-        train_splat.py                   # a splat on the Jetson from a bag (not a benchmark)
+        train_splat.py                   # a splat on the Jetson from a bag (not a benchmark); held-out scoring
       cli.py                             # python -m gs_explore export|align|prep|retrain|proxy-eval|push|train|selftest|replay
-    config/{onboard,onboard_proxy,offline,jetson}.yaml
+    config/{onboard,onboard_proxy,offline,jetson,jetson_hq,jetson_best}.yaml
     test/                                # CPU tests: synthetic room + synthetic rover bag
   docker/Dockerfile.retrain              # NRP batch image: PyTorch + gsplat (compiled) + gs_explore[offline]; no ROS
   deploy/nrp/                            # render_job.py (Job manifests + rule checks), nrp.env settings
@@ -319,6 +319,25 @@ The script uploads the bag and GLIM trajectory, creates the two configs as Confi
 - The analysis refuses to compare results whose `config_sha256` differ.
 - The onboard planner is not deterministic (`deterministic: false` for speed); nothing reported comes from it directly.
 
+### 6.4 Splat-quality options (offline only, default off)
+
+Four options of the one training loop, for sharper offline splats. Each defaults to off, so `onboard*.yaml`, `offline.yaml` and every existing result behave as before; online mode rejects all four, because GauSS-MI, the planner and the live mapper are 3DGS with fixed keyframe poses and raw colours. They follow gsplat v1.5.3's reference trainers (`examples/simple_trainer.py`, `examples/simple_trainer_2dgs.py`, `examples/lib_bilagrid.py`).
+
+| Option | What it does | Reference settings |
+|---|---|---|
+| `model.rasterize_mode: antialiased` | gsplat's 2D low-pass filter with opacity compensation (Mip-Splatting); no sub-pixel needles that alias away from the keyframes | `rasterization(rasterize_mode=...)`; works packed and unpacked |
+| `train.pose_opt` | a learnable SE(3) correction per training keyframe: 9 numbers (translation + 6D rotation), zero at the start, right-multiplied onto camera-to-world | `CameraOptModule`; Adam lr `pose_opt_lr` 1e-5 decayed to 0.01×, weight decay `pose_opt_reg` 1e-6 |
+| `train.appearance: affine` | a learnable 3×3 + bias colour transform per training keyframe, applied to the render in the loss only (exposure, white balance); an L2 term (`appearance_reg`, 0.01) pulls it to identity | the bilateral grid with a 1×1×1 grid, which is exactly this transform: Adam lr 2e-3 (eps 1e-15), linear warm-up from 0.01× over 1000 steps, then decay to 0.01× |
+| `model.type: 2dgs` | flat surfels via `rasterization_2dgs`, with normal consistency (rendered normal vs normal of the rendered depth, `lambda_normal` 0.05 from step 7000) and depth distortion (`lambda_dist` 0.01 from step 3000) | `simple_trainer_2dgs.py`, `DefaultStrategy(key_for_gradient="gradient_2dgs")` |
+
+Notes on 2DGS. MCMC is rejected: its relocation and noise injection use the 3D covariance, and no gsplat example pairs it with 2DGS. `DefaultStrategy` has no cap, so after each densification step the faintest Gaussians above `model.max_gaussians` are removed (memory stays bounded on the Jetson). Seeded surfels start on the observed surface (normal from the depth map; facing the camera where depth is missing) instead of the example's random rotations, which matters for a floor seen at grazing angles. `max_anisotropy` acts on the two in-plane axes. Anti-aliasing is 3DGS-only (`rasterization_2dgs` has no `rasterize_mode`; the example asserts it off).
+
+**`model.json`.** A splat needs the rasterizer it was trained with, so `train`, `retrain` and `eval-splat` write `model.json` (`type`, `rasterize_mode`, `sh_degree`) next to `point_cloud.ply`, and everything that renders a splat reads it: the viewer, `train`'s evaluation, `retrain`, `eval-splat`, `proxy-eval`. A PLY without one (live maps, splatfacto, older splats) is 3DGS, classic. `proxy-eval` refuses a 2DGS splat. The PLY itself stays in the standard 3DGS layout.
+
+**Held-out scoring.** Held-out views never get a learned correction. `train` and `eval-splat` report each held-out metric four ways: raw at the GLIM pose; colour-corrected (a 3×3 + bias transform fitted to each held-out image by least squares on unclipped pixels, `metrics.fit_affine_color`, after gsplat's `color_correct`); after test-time pose refinement (`retrain.refine_pose`, `eval.pose_refine_iters`); and both. **The headline is pose-refined + colour-corrected** (`metrics.json: headline`), applied identically to every splat, with or without the options: no model can predict an unseen frame's exposure and white balance (they drift with auto-exposure, as in teleop bags; benchmark sessions lock them, §7.2), and the benchmark already refines held-out poses. The raw numbers stay in the file. `retrain` adds the colour-corrected metrics only when `train.appearance` is on, so `offline.yaml`'s `metrics.json` is unchanged.
+
+**Measuring them.** `scripts/splat_ablation.sh` (Jetson host) trains one arm per option and the combinations on one run package at a short budget, with every step schedule compressed by the same factor (as gsplat's `--steps_scaler`), and writes a table; `--final` trains `jetson_best.yaml` at the full budget and scores the existing `jetson_hq` splat on the same frames.
+
 ## 7. Evaluation protocol
 
 ### 7.1 Session structure
@@ -354,13 +373,15 @@ All under `ros2_ws_offboard/src/gs_explore/config/`. Shared sections mean the sa
 | `onboard_proxy.yaml` | online, `uncertainty.method: proxy` | the fallback planner; identical to `onboard.yaml` otherwise |
 | `offline.yaml` | offline | the benchmark: NRP `prep` and `retrain` |
 | `jetson.yaml` | offline | `gs-explore train` on the Jetson (a splat from a bag; not a benchmark) |
+| `jetson_hq.yaml` | offline | denser keyframes, 30k iterations |
+| `jetson_best.yaml` | offline | `jetson_hq.yaml` + the splat-quality options (§6.4); provisional until the ablation has run |
 
 | Section | Online | Offline | Notes |
 |---|---|---|---|
 | `schema_version`, `mode`, `seed` | ✓ | ✓ | `seed` in offline mode is overridden by `--seed` |
 | `devices` | train, score | train | e.g. `cuda:0` |
-| `camera`, `keyframes`, `model`, `strategy` | ✓ | ✓ | the keyframe rule is the same in every file |
-| `train` | `iters_per_cycle`, `cycle_time_limit_s` (gaussmi only) | `iters`, `wall_clock_limit_s` | loss weights, learning rates |
+| `camera`, `keyframes`, `model`, `strategy` | ✓ | ✓ | the keyframe rule is the same in every file; `model.type` / `rasterize_mode` are offline-only (§6.4) |
+| `train` | `iters_per_cycle`, `cycle_time_limit_s` (gaussmi only) | `iters`, `wall_clock_limit_s`; `pose_opt`, `appearance` (§6.4) | loss weights, learning rates |
 | `uncertainty` (+ `proxy`), `planner`, `mission`, `online`, `ros` | ✓ | | |
 | `export`, `align`, `eval` | | ✓ | |
 

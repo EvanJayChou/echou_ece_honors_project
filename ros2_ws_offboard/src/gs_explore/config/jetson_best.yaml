@@ -1,0 +1,134 @@
+# gs_explore on the Jetson Orin Nano: jetson_hq.yaml plus the splat-quality options.
+# Used with scripts/splat_from_bag.sh --config <this> --run-id <bag>_best. NOT the benchmark
+# config (benchmark numbers come only from offline.yaml on NRP, docs/3dgs_design.md §7.3).
+#
+# PROVISIONAL (2026-12-05): written before the ablation (scripts/splat_ablation.sh) has run
+# on the Jetson. It holds the 3DGS combination expected to win: anti-aliased rasterization,
+# per-keyframe pose refinement and per-keyframe exposure compensation. Replace these four
+# lines with the ablation's winner (its results.md), then train with --final:
+#   model.type / model.rasterize_mode / train.pose_opt / train.appearance
+#
+# Differences from jetson_hq.yaml (same keyframes, held-out frames, budget and memory):
+#   rasterize_mode antialiased   gsplat's 2D filter: no sub-pixel needles that alias and
+#                                sparkle away from the keyframes
+#   pose_opt                     a learned SE(3) correction per training keyframe (GLIM
+#                                pose + LiDAR-camera time offset + mount errors);
+#                                cameras.json holds the corrected poses
+#   appearance affine            a learned 3x3 + bias colour transform per training
+#                                keyframe soaks up the OAK-D's auto-exposure / white
+#                                balance, instead of view-dependent colour (glassy smears)
+#   eval.pose_refine_iters 200   held-out views are also scored after test-time pose
+#                                refinement, as the benchmark does
+# Held-out metrics: see metrics.json `headline` (pose-refined + colour-corrected).
+
+schema_version: 1
+mode: offline
+seed: 0
+
+devices:
+  train: cuda:0
+
+camera:
+  depth_scale: 0.001
+  depth_min_m: 0.3
+  depth_max_m: 6.0
+  image_downscale: 2       # 1280x720 -> 640x360: 4x fewer pixels per iteration
+  depth_edge_rel: 0.05     # drop stereo "flying pixels" at depth edges (floaters)
+
+keyframes:                 # denser than the shared planner rule (see header)
+  min_translation_m: 0.05
+  min_rotation_rad: 0.08
+  min_laplacian_var: 100.0
+
+model:
+  type: 3dgs               # 3dgs | 2dgs (2dgs: strategy default; see README)
+  rasterize_mode: antialiased   # classic | antialiased (3dgs only); stored in model.json
+  sh_degree: 1             # 12 color coefficients per Gaussian instead of 48
+  init:
+    source: depth
+    pixel_stride: 8
+    opacity: 0.1
+    seed_mask_alpha: 0.5     # each keyframe seeds only what earlier ones don't explain
+    seed_mask_depth_rel: 0.1
+  max_gaussians: 400000
+  max_scale_m: 0.5
+  max_anisotropy: 10.0
+
+strategy:
+  type: mcmc               # hard cap on Gaussians = predictable memory
+  params:
+    cap_max: 400000
+    refine_every: 100
+    refine_start_iter: 500
+    refine_stop_iter: 25000
+  opacity_reg: 0.01
+  scale_reg: 0.01
+
+train:
+  iters: 30000
+  # Per invocation. Exceeding it stops with exit code 3 after the last checkpoint;
+  # re-running the same command resumes.
+  wall_clock_limit_s: 14400
+  scene_scale: auto
+  sh_degree_interval: 1000
+  packed: true             # lower memory, slightly slower (gsplat docs)
+  deterministic: true
+  pose_opt: true           # per-keyframe SE(3) correction (gsplat simple_trainer settings)
+  pose_opt_lr: 1.0e-5
+  pose_opt_reg: 1.0e-6
+  appearance: affine       # none | affine: per-keyframe exposure / white balance (training only)
+  appearance_lr: 2.0e-3
+  appearance_reg: 0.01     # L2 pull of each transform towards identity
+  loss:
+    lambda_dssim: 0.2
+    lambda_depth: 0.1
+  lr:
+    means: 1.6e-4
+    means_final_factor: 0.01
+    scales: 5.0e-3
+    quats: 1.0e-3
+    opacities: 5.0e-2
+    sh0: 2.5e-3
+    shN: 1.25e-4
+
+export:
+  color_topic: /oakd/color/image_raw
+  depth_topic: /oakd/depth/image_raw
+  camera_info_topic: /oakd/color/camera_info
+  lidar_topic: /livox/lidar
+  mission_topic: /mission/control
+  decision_topic: /gs_explore/cycle   # onboard planner decisions -> decisions.jsonl
+  lidar_frame: livox_frame
+  base_frame: base_link
+  max_pose_gap_s: 0.15
+  rgb_format: png
+  map_every_n_scans: 5
+  map_voxel_m: 0.05
+  lidar_min_range_m: 0.3
+  lidar_max_range_m: 20.0
+
+align:                     # unused by `train`; required by the offline schema
+  voxel_m: 0.05
+  max_correspondence_m: 0.3
+  iterations: 60
+  normal_neighbors: 20
+  min_fitness: 0.6
+  max_rmse_m: 0.05
+
+eval:                      # `train` reports PSNR/SSIM on its own hold-out frames
+  heldout:
+    min_translation_m: 0.3
+    min_rotation_rad: 0.3
+    max_views: 80
+    min_laplacian_var: null
+  pose_refine_iters: 200   # also score held-out views after test-time pose refinement
+  pose_refine_lr: 1.0e-3
+  metrics: [psnr, ssim]
+  lpips_net: alex
+  coverage:
+    voxel_m: 0.05
+    surface_dist_m: 0.05
+    min_opacity: 0.5
+    depth_stride: 8
+    room_bounds: null
+  save_renders: false

@@ -73,3 +73,12 @@ def evenly_subsample(indices: List[int], max_count: int) -> List[int]:
         return list(indices)
     pick = np.linspace(0, len(indices) - 1, max_count).round().astype(int)
     return [indices[i] for i in np.unique(pick)]
+
+
+def split_holdout(keyframes: List[int], every: int):
+    """(train, test): every `every`-th keyframe is a test view (none if every <= 1)."""
+    if every <= 1:
+        return list(keyframes), []
+    test = keyframes[every - 1::every]
+    held = set(test)
+    return [k for k in keyframes if k not in held], test

@@ -15,9 +15,9 @@ Design: [docs/3dgs_design.md](../../../docs/3dgs_design.md).
 | `gs_explore/online/` | The planning session (one stop-and-go cycle per call) with its two backends, and the transport interface (`ReplayTransport` for recorded runs) | `proxy`: NumPy only. `gaussmi`: GPU |
 | `gs_explore/ros/` | `explorer_node` (the onboard ROS 2 node) and its ROS-free helpers | rclpy, tf2_ros, nav2_msgs |
 | `gs_explore/offline/` | `export`, `align`, `retrain`, `proxy_eval`, the S3/directory store and the three NRP stages, `train_splat` | export/align/prep: no PyTorch, no GPU |
-| `config/` | `onboard.yaml`, `onboard_proxy.yaml`, `offline.yaml` (the benchmark), `jetson.yaml` (a splat on the Jetson); loading is strict (unknown keys are errors) | |
+| `config/` | `onboard.yaml`, `onboard_proxy.yaml`, `offline.yaml` (the benchmark), `jetson.yaml`, `jetson_hq.yaml`, `jetson_best.yaml` (splats on the Jetson); loading is strict (unknown keys are errors) | |
 | `gs_explore/viewer.py` | `view`: browse a splat in a web browser, rendered with gsplat on this machine | PyTorch + gsplat + viser |
-| `test/` | 81 tests on a synthetic room and a synthetic rover bag | CPU only |
+| `test/` | 108 tests on a synthetic room and a synthetic rover bag | CPU only |
 
 Commands (`gs-explore` after `pip install`, or `python -m gs_explore` anywhere):
 
@@ -122,7 +122,31 @@ scripts/splat_from_bag.sh --selftest [--config .../onboard.yaml]       # does gs
 scripts/splat_from_bag.sh bags/<bag>                                    # GLIM -> export -> train
 ```
 
-Outputs: `bags/<bag>_glim/`, `runs/<bag>/` and `splats/<bag>/` (`point_cloud.ply`, `renders/` with ground truth | render for held-back frames, `metrics.json`). Re-running skips finished steps and resumes training from its checkpoint. Config: `config/jetson.yaml` (640×360, SH degree 1, ≤ 400k Gaussians, 10k iterations; first guesses). For a sharper splat: `--config ros2_ws_offboard/src/gs_explore/config/jetson_hq.yaml --run-id <bag>_hq` (3–4x more training views, 30k iterations; roughly 3x longer, resumable).
+Outputs: `bags/<bag>_glim/`, `runs/<bag>/` and `splats/<bag>/` (`point_cloud.ply`, `model.json`, `cameras.json`, `renders/` with ground truth | render [| pose-refined + colour-corrected render] for held-back frames, `metrics.json`). Re-running skips finished steps and resumes training from its checkpoint. Config: `config/jetson.yaml` (640×360, SH degree 1, ≤ 400k Gaussians, 10k iterations; first guesses). For a sharper splat: `--config ros2_ws_offboard/src/gs_explore/config/jetson_hq.yaml --run-id <bag>_hq` (3–4x more training views, 30k iterations; roughly 3x longer, resumable).
+
+**Held-out metrics** in `metrics.json`: `psnr_mean`/`ssim_mean` (raw, at the GLIM pose), `*_cc_mean` (after fitting a 3×3 + bias colour transform to each held-out image: exposure and white balance aren't the model's to predict), and with `eval.pose_refine_iters > 0` also `*_pr_mean` and `*_pr_cc_mean` (after test-time pose refinement). `headline` names the one to compare: pose-refined + colour-corrected when refinement is on.
+
+### Splat-quality options (offline only, all off by default)
+
+| Option | Config | Effect |
+|---|---|---|
+| Anti-aliased rasterization | `model.rasterize_mode: antialiased` | gsplat's 2D filter: fewer sub-pixel needles that alias away from the keyframes |
+| Camera pose refinement | `train.pose_opt: true` | learns an SE(3) correction per training keyframe; `cameras.json` holds the corrected poses |
+| Exposure / white balance | `train.appearance: affine` | learns a 3×3 + bias colour transform per training keyframe, used in the loss only |
+| 2D Gaussian splatting | `model.type: 2dgs` | flat surfels with normal and distortion losses; needs `strategy.type: default` (MCMC is rejected) and can't be anti-aliased |
+
+Settings follow gsplat v1.5.3's `simple_trainer.py` / `simple_trainer_2dgs.py`; details in design §6.4. A splat is always rendered with the rasterizer it was trained with: `model.json` next to the `.ply` says which, and the viewer, `train`, `retrain`, `eval-splat` and `proxy-eval` read it (no `model.json` = 3DGS, classic; `proxy-eval` refuses 2DGS). Online configs reject all four. `config/jetson_best.yaml` is `jetson_hq.yaml` with the options expected to win (3DGS + anti-aliasing + pose + exposure): **provisional until the ablation below has run**.
+
+**Measuring them** (Jetson host, robot stack stopped; ~3–4 h unattended, re-runnable):
+
+```bash
+scripts/splat_ablation.sh                  # selftest per option, then 7 arms x 7000 iterations on
+                                           # runs/rover_20261203_184208_hq -> splats/ablation_<run>/results.md
+# edit config/jetson_best.yaml to the winner, then:
+scripts/splat_ablation.sh --final          # jetson_best at 30k -> splats/<run>_best; baseline vs best -> final.md
+```
+
+Arms: baseline (`jetson_hq.yaml`), +anti-aliasing, +pose, +exposure, +2DGS, all 3DGS options, 2DGS + pose + exposure. Each arm is a config generated from `jetson_hq.yaml` (`splats/ablation_<run>/configs/`) with `eval.pose_refine_iters: 200` and its step schedules compressed to the shorter budget. The table has held-out PSNR/SSIM (raw, colour-corrected, pose-refined, both), training time, Gaussians, peak GPU memory (PyTorch) and peak system RAM (`tegrastats`).
 
 ## A reference reconstructor: Nerfstudio splatfacto
 
@@ -157,6 +181,8 @@ The tests never call gsplat: it needs CUDA, even on its PyTorch reference path. 
 | Config, geometry, keyframe rule, run package, occupancy/path distances, export (synthetic rover bag, incl. decision log), ICP | Tested here (CPU) |
 | View-count proxy: counting, direction channels, occlusion, scoring, done rule; proxy session needs no PyTorch | Tested here (CPU) |
 | Trainer loop, appending Gaussians, checkpoint resume, determinism, retrain outputs/idempotency/timeout, replay with both backends | Tested here with the stand-in renderer |
+| Splat-quality options: config rules (offline only; 2DGS needs DefaultStrategy, no anti-aliasing), `model.json` and rasterizer dispatch in train / eval-splat / viewer / proxy-eval, pose and colour corrections (identity at start, gradients, schedules, exact checkpoint resume, refined `cameras.json`), colour-corrected and pose-refined held-out metrics, 2DGS losses with their start steps, surfel orientation from depth | Tested here with the stand-in renderers (`fake_render`, `fake_render_2dgs`) |
+| 2DGS with gsplat's own `DefaultStrategy` (densification on `gradient_2dgs`, the Gaussian cap) | Tested here on CPU when gsplat's Python code is installed (`pip install --no-deps` with `BUILD_NO_CUDA=1`); skipped otherwise |
 | GauSS-MI update and information | Tested against a brute-force computation of the same formulas |
 | NRP stages through a local store (prep, retrain, proxy-eval, idempotency); S3 store against a fake client | Tested here (CPU) |
 | Job manifests and rule checks (`nrp_batch.sh --dry-run`, rejected bad manifests) | Checked here |
@@ -164,6 +190,7 @@ The tests never call gsplat: it needs CUDA, even on its PyTorch reference path. 
 | Viewer: loading, camera math, render modes; a headless browser connecting, orbiting and getting frames | Tested here with the stand-in renderer (one-off browser check, not in `test/`) |
 | **`explorer_node` under ROS 2 Jazzy, Nav2 goals, TF** | **Not run yet** (needs the rover) |
 | **Real gsplat rendering, densification, LPIPS, image quality, speed and memory on the Jetson** | **Not run yet: needs a CUDA GPU** |
+| **The splat-quality options on the GPU** (`selftest` with each, the ablation, `jetson_best.yaml` at 30k) | **Not run yet**: `scripts/splat_ablation.sh` on the Jetson host |
 | `Dockerfile.splat` (gsplat 1.5.3 + CUDA 13.2 + ROS on NGC), `Dockerfile.retrain` builds; real S3 | Not built / not run yet |
 | Export on a real rover bag | **Step 2** |
 | GauSS-MI ranking vs the authors' reference code | Not done (design §9) |

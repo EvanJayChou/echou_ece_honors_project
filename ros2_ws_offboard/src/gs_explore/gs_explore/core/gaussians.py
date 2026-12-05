@@ -37,11 +37,13 @@ def num_sh_bases(degree: int) -> int:
 
 def backproject_rgbd(rgb: np.ndarray, depth_m: np.ndarray, K: np.ndarray,
                      T_world_cam: np.ndarray, stride: int, depth_min: float,
-                     depth_max: float, mask: Optional[np.ndarray] = None):
+                     depth_max: float, mask: Optional[np.ndarray] = None,
+                     return_pixels: bool = False):
     """Sample every `stride`-th pixel with valid depth (and mask[v, u], if given).
 
     Returns world points (M,3), colors in [0,1] (M,3), and a per-point radius (M,):
-    the footprint of one sample (stride pixels) at its depth.
+    the footprint of one sample (stride pixels) at its depth; with return_pixels, also
+    the sampled pixels (v, u).
     """
     pts, v, u, z = backproject_depth(depth_m, K, T_world_cam, stride, depth_min, depth_max)
     if mask is not None:
@@ -49,17 +51,59 @@ def backproject_rgbd(rgb: np.ndarray, depth_m: np.ndarray, K: np.ndarray,
         pts, v, u, z = pts[keep], v[keep], u[keep], z[keep]
     colors = rgb[v, u].astype(np.float32) / 255.0
     radius = z * stride / (0.5 * (K[0, 0] + K[1, 1])) * 0.5
-    return pts.astype(np.float32), colors, radius.astype(np.float32)
+    out = (pts.astype(np.float32), colors, radius.astype(np.float32))
+    return out + ((v, u),) if return_pixels else out
+
+
+def surfel_quats(depth_m: np.ndarray, K: np.ndarray, T_world_cam: np.ndarray,
+                 v: np.ndarray, u: np.ndarray, step: int = 2) -> np.ndarray:
+    """(M, 4) wxyz orientations for 2DGS surfels seeded at pixels (v, u): the surfel's
+    normal (its local z axis) is the depth map's surface normal there (central differences
+    `step` pixels apart), turned towards the camera; where a neighbour has no depth, the
+    surfel faces the camera. A floor seen at a grazing angle starts flat on the floor."""
+    h, w = depth_m.shape
+    v, u = np.asarray(v), np.asarray(u)
+
+    def cam_pt(vv, uu):
+        vv, uu = np.clip(vv, 0, h - 1), np.clip(uu, 0, w - 1)
+        z = depth_m[vv, uu]
+        return np.stack([(uu - K[0, 2]) / K[0, 0] * z, (vv - K[1, 2]) / K[1, 1] * z, z], -1), z
+
+    pr, zr = cam_pt(v, u + step)
+    pl, zl = cam_pt(v, u - step)
+    pd, zd = cam_pt(v + step, u)
+    pu, zu = cam_pt(v - step, u)
+    inside = (u - step >= 0) & (u + step < w) & (v - step >= 0) & (v + step < h)
+    ok = inside & (zr > 0) & (zl > 0) & (zd > 0) & (zu > 0)
+    n = np.cross(pr - pl, pd - pu)
+    norm = np.linalg.norm(n, axis=-1, keepdims=True)
+    ok &= norm[:, 0] > 1e-12
+    n = np.where(ok[:, None], n / np.maximum(norm, 1e-12), 0.0)
+    ray = np.stack([(u - K[0, 2]) / K[0, 0], (v - K[1, 2]) / K[1, 1], np.ones(len(u))], -1)
+    ray /= np.linalg.norm(ray, axis=-1, keepdims=True)
+    n = np.where((np.sum(n * ray, -1) > 0)[:, None], -n, n)        # face the camera
+    n = np.where(ok[:, None], n, -ray)
+    n = n @ np.asarray(T_world_cam)[:3, :3].T                        # world frame
+    # shortest rotation taking +z to n: q = normalize([1 + n_z, -n_y, n_x, 0])
+    q = np.stack([1.0 + n[:, 2], -n[:, 1], n[:, 0], np.zeros(len(n))], -1)
+    flip = q[:, 0] < 1e-6                                            # n = -z: 180 deg about x
+    q[flip] = [0.0, 1.0, 0.0, 0.0]
+    return (q / np.linalg.norm(q, axis=-1, keepdims=True)).astype(np.float32)
 
 
 def make_gaussians(points: np.ndarray, colors: np.ndarray, radius: np.ndarray,
-                   sh_degree: int, init_opacity: float, device) -> Dict[str, torch.Tensor]:
-    """Raw tensors (not Parameters) for new Gaussians."""
+                   sh_degree: int, init_opacity: float, device,
+                   quats: Optional[np.ndarray] = None) -> Dict[str, torch.Tensor]:
+    """Raw tensors (not Parameters) for new Gaussians (identity rotation unless `quats`,
+    (n, 4) wxyz, is given)."""
     n = len(points)
     k = num_sh_bases(sh_degree)
     rad = np.maximum(radius, 1e-4)
-    quats = torch.zeros((n, 4))
-    quats[:, 0] = 1.0
+    if quats is None:
+        quats = torch.zeros((n, 4))
+        quats[:, 0] = 1.0
+    else:
+        quats = torch.from_numpy(np.ascontiguousarray(quats, dtype=np.float32))
     return {
         'means': torch.from_numpy(points).float(),
         'scales': torch.log(torch.from_numpy(rad).float())[:, None].repeat(1, 3),

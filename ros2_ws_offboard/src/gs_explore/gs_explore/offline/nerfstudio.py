@@ -3,10 +3,12 @@
   export-ns   run package -> a Nerfstudio dataset (transforms.json, images, depth, initial
               points): the same keyframes, the same train / held-out split and the same
               resolution as `gs-explore train` with the same config
-  eval-splat  any standard 3DGS .ply (e.g. splatfacto's `ns-export gaussian-splat`) ->
-              back into the run's world frame (glim_map), rendered with gsplat at the
-              held-out keyframes, PSNR / SSIM (/ LPIPS): metrics.json comparable 1:1 with
-              `gs-explore train`'s
+  eval-splat  any standard 3DGS .ply (e.g. splatfacto's `ns-export gaussian-splat`, or a
+              `train` splat) -> back into the run's world frame (glim_map), rendered with
+              gsplat at the held-out keyframes, PSNR / SSIM (/ LPIPS), raw and colour-
+              corrected (and pose-refined if the config's eval.pose_refine_iters > 0):
+              metrics.json comparable 1:1 with `gs-explore train`'s. A model.json next to
+              the .ply (2dgs, antialiased) selects the rasterizer; none = 3dgs / classic
 
 What this answers: is our trainer (core/trainer.py) or the capture the limit? Same data,
 same held-out frames, same renderer and metrics; only the training differs. For the
@@ -32,7 +34,8 @@ import numpy as np
 
 from gs_explore.core.config import Config
 from gs_explore.core.geometry import backproject_depth, drop_depth_edges
-from gs_explore.core.keyframes import KeyframeSelector, laplacian_variance, select_keyframes
+from gs_explore.core.keyframes import (KeyframeSelector, laplacian_variance, select_keyframes,
+                                       split_holdout)
 from gs_explore.core.runpkg import RunPackage, _cv2, resize_image
 
 log = logging.getLogger(__name__)
@@ -43,8 +46,6 @@ NERFSTUDIO_VERSION = '1.1.5'
 
 def keyframe_split(cfg: Config, run: RunPackage, holdout_every: int):
     """(train, test) frame indices exactly as `gs-explore train` picks them."""
-    from gs_explore.offline.train_splat import split_holdout
-
     sel = KeyframeSelector.from_cfg(cfg.keyframes)
     sharp = ([laplacian_variance(run.load_rgb(i)) for i in range(len(run.frames))]
              if sel.needs_sharpness else None)
@@ -187,20 +188,43 @@ def to_world(params, R: np.ndarray, t: np.ndarray, scale: float) -> None:
         params['scales'].data.add_(-float(np.log(scale)))
 
 
+class SplatRenderer:
+    """A loaded splat with Trainer's render() / params interface (for evaluate_heldout and
+    retrain.refine_pose), rendered with the rasterizer its model.json names."""
+
+    def __init__(self, params, spec, render_fn=None):
+        from gs_explore.core.render import model_render_fn
+
+        self.params = params
+        self.spec = spec
+        self.render_fn = model_render_fn(spec, render_fn)
+        self.sh_degree = int(round(np.sqrt(params['shN'].shape[1] + 1))) - 1
+
+    def render(self, viewmats, Ks, width, height, sh_degree=None, render_mode='RGB',
+               params=None, **kw):
+        from gs_explore.core.gaussians import activated
+
+        a = activated(params if params is not None else self.params)
+        return self.render_fn(means=a['means'], quats=a['quats'], scales=a['scales'],
+                              opacities=a['opacities'], colors=a['colors'], viewmats=viewmats,
+                              Ks=Ks, width=width, height=height,
+                              sh_degree=self.sh_degree if sh_degree is None else sh_degree,
+                              render_mode=render_mode, **kw)
+
+
 def eval_splat(cfg: Config, run_dir: Path, dataset_dir: Path, splat_ply: Path, out_dir: Path,
                ns_transforms: Optional[Path] = None, device: Optional[str] = None,
                render_fn=None, lpips: bool = False) -> dict:
-    """Score a splat on the export's held-out frames, like `gs-explore train` does."""
-    import torch
+    """Score a splat on the export's held-out frames, like `gs-explore train` does.
 
-    from gs_explore.core.gaussians import activated, load_ply, save_ply
-    from gs_explore.core.metrics import psnr, ssim
-    from gs_explore.core.render import gsplat_render
+    `render_fn` replaces gsplat's rasterizer for the splat's model type (tests)."""
+    from gs_explore.core.gaussians import load_ply, save_ply
+    from gs_explore.core.render import read_model_spec, write_model_spec
     from gs_explore.core.trainer import views_from_package
+    from gs_explore.offline.train_splat import evaluate_heldout, summarize
     from gs_explore.online.live import write_cameras
 
     device = device or cfg.devices.train
-    render_fn = render_fn or gsplat_render
     run = RunPackage(run_dir)
     split = json.loads((Path(dataset_dir) / 'split.json').read_text())
     if split['run_id'] != run.run_id:
@@ -209,14 +233,15 @@ def eval_splat(cfg: Config, run_dir: Path, dataset_dir: Path, splat_ply: Path, o
         raise ValueError('the config\'s image_downscale differs from the export\'s')
     test_idx: List[int] = split['eval']
 
+    spec = read_model_spec(Path(splat_ply))
     params = load_ply(Path(splat_ply), device)
     if ns_transforms is not None:
         to_world(params, *load_ns_transform(ns_transforms))
-    k = params['shN'].shape[1] + 1
-    sh_degree = int(round(np.sqrt(k))) - 1
+    splat = SplatRenderer(params, spec, render_fn)
     out = Path(out_dir)
-    (out / 'renders').mkdir(parents=True, exist_ok=True)
+    out.mkdir(parents=True, exist_ok=True)
     save_ply(params, out / 'point_cloud.ply')            # in the world frame: view_splat.sh works
+    write_model_spec(spec, out / 'point_cloud.ply', splat.sh_degree)
     views = views_from_package(run, test_idx, cfg, device)
     write_cameras(views_from_package(run, split['train'], cfg, device), out / 'cameras.json')
 
@@ -224,32 +249,18 @@ def eval_splat(cfg: Config, run_dir: Path, dataset_dir: Path, splat_ply: Path, o
     if lpips:
         from gs_explore.core.metrics import Lpips
         lp = Lpips(cfg.eval.lpips_net if cfg.eval else 'alex', device)
-    cv2 = _cv2()
-    rows = []
-    a = activated(params)
-    with torch.no_grad():
-        for i, v in zip(test_idx, views):
-            img, _, _ = render_fn(means=a['means'], quats=a['quats'], scales=a['scales'],
-                                  opacities=a['opacities'], colors=a['colors'],
-                                  viewmats=v.viewmat[None], Ks=v.K[None], width=v.width,
-                                  height=v.height, sh_degree=sh_degree, render_mode='RGB')
-            img, gt = img[0, ..., :3].clamp(0, 1), v.rgb.float() / 255.0
-            row = {'frame_idx': i, 'psnr': psnr(img, gt), 'ssim': float(ssim(img, gt))}
-            if lp is not None:
-                row['lpips'] = lp(img, gt)
-            rows.append(row)
-            pair = torch.cat([gt, img], dim=1).cpu().numpy()
-            cv2.imwrite(str(out / 'renders' / f'{i:06d}.png'),
-                        (pair[:, :, ::-1] * 255).round().astype(np.uint8))
-    mean = lambda key: (float(np.mean([r[key] for r in rows if np.isfinite(r[key])]))  # noqa: E731
-                        if rows and key in rows[0] else None)
+    refine_iters = cfg.eval.pose_refine_iters if cfg.eval is not None else 0
+    rows = evaluate_heldout(splat, test_idx, views, out / 'renders', refine_iters,
+                            cfg.eval.pose_refine_lr if cfg.eval is not None else 1e-3, lpips=lp)
+    lp_vals = [r['lpips'] for r in rows if 'lpips' in r]
     metrics = {
         'run_id': run.run_id, 'splat': str(splat_ply), 'config_sha256': cfg.sha256,
-        'num_gaussians': int(params['means'].shape[0]), 'sh_degree': sh_degree,
-        'num_test_views': len(rows), 'psnr_mean': mean('psnr'), 'ssim_mean': mean('ssim'),
-        'lpips_mean': mean('lpips'), 'per_view': rows,
+        'model': {'type': spec.type, 'rasterize_mode': spec.rasterize_mode},
+        'num_gaussians': int(params['means'].shape[0]), 'sh_degree': splat.sh_degree,
+        'num_test_views': len(rows), **summarize(rows, refine_iters),
+        'lpips_mean': float(np.mean(lp_vals)) if lp_vals else None, 'per_view': rows,
         'note': 'same held-out keyframes, renderer and metrics as gs-explore train with this '
-                'config; compare psnr_mean/ssim_mean directly',
+                'config; compare the headline metric (and psnr_mean/ssim_mean) directly',
     }
     (out / 'metrics.json').write_text(json.dumps(metrics, indent=2))
     return metrics

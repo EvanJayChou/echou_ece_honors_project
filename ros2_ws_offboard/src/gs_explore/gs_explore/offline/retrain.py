@@ -28,9 +28,9 @@ from gs_explore.core.gaussians import save_ply
 from gs_explore.core.geometry import backproject_depth, invert_pose, path_length, read_tum
 from gs_explore.core.keyframes import (KeyframeSelector, evenly_subsample, laplacian_variance,
                                        select_keyframes)
-from gs_explore.core.metrics import (Lpips, ObservedCoverage, auc, crop_to_bounds, psnr,
-                                     reconstruction_completeness, ssim)
-from gs_explore.core.render import RenderFn
+from gs_explore.core.metrics import (Lpips, ObservedCoverage, auc, crop_to_bounds,
+                                     fit_affine_color, psnr, reconstruction_completeness, ssim)
+from gs_explore.core.render import RenderFn, write_model_spec
 from gs_explore.core.runpkg import RunPackage
 from gs_explore.core.trainer import Trainer, TrainView, views_from_package
 
@@ -55,7 +55,8 @@ def _so3_exp(w: torch.Tensor) -> torch.Tensor:
 
 
 def refine_pose(trainer: Trainer, v: TrainView, iters: int, lr: float) -> torch.Tensor:
-    """Test-time pose refinement with the Gaussians frozen (same for every arm)."""
+    """Test-time pose refinement with the Gaussians frozen (same for every arm). `trainer`
+    is anything with .params and .render(viewmats, Ks, w, h, params=...) like a Trainer."""
     delta = torch.zeros(6, device=v.K.device, requires_grad=True)
     opt = torch.optim.Adam([delta], lr=lr)
     params = {k: p.detach() for k, p in trainer.params.items()}
@@ -133,6 +134,7 @@ def retrain(cfg: Config, run_dir: Path, heldout_dir: Path, out_dir: Path, seed: 
                  st.loss_mean, st.num_gaussians)
     train_seconds = time.monotonic() - t_train
     save_ply(trainer.params, tmp / 'point_cloud.ply')
+    write_model_spec(trainer.spec, tmp / 'point_cloud.ply', cfg.model.sh_degree)
 
     # ── held-out views ──
     ev = cfg.eval
@@ -142,6 +144,8 @@ def retrain(cfg: Config, run_dir: Path, heldout_dir: Path, out_dir: Path, seed: 
         select_keyframes(held.poses(), h_sel, _sharpness(held, h_sel.needs_sharpness)),
         ev.heldout.max_views)
     lp = Lpips(ev.lpips_net, device) if 'lpips' in ev.metrics else None
+    # train.appearance: also score each view after fitting the same colour transform to it
+    color_corrected = cfg.train.appearance != 'none'
     rows = []
     for i, v in zip(h_idx, _views(held, h_idx, cfg, device, T_fix=T_run_ref)):
         T = refine_pose(trainer, v, ev.pose_refine_iters, ev.pose_refine_lr) \
@@ -157,6 +161,14 @@ def retrain(cfg: Config, run_dir: Path, heldout_dir: Path, out_dir: Path, seed: 
             row['ssim'] = float(ssim(img, gt))
         if lp is not None:
             row['lpips'] = lp(img, gt)
+        if color_corrected:
+            cc = fit_affine_color(img, gt)
+            if 'psnr' in ev.metrics:
+                row['psnr_cc'] = psnr(cc, gt)
+            if 'ssim' in ev.metrics:
+                row['ssim_cc'] = float(ssim(cc, gt))
+            if lp is not None:
+                row['lpips_cc'] = lp(cc, gt)
         rows.append(row)
         if ev.save_renders:
             from gs_explore.core.runpkg import _cv2
@@ -192,6 +204,12 @@ def retrain(cfg: Config, run_dir: Path, heldout_dir: Path, out_dir: Path, seed: 
         'run_id': run.run_id, 'arm': run.manifest.get('arm'), 'heldout_id': held.run_id,
         'seed': seed, 'config_sha256': cfg.sha256,
         **{k: agg(k) for k in ('psnr', 'ssim', 'lpips') if k in ev.metrics},
+        **({f'{k}_cc': agg(f'{k}_cc') for k in ('psnr', 'ssim', 'lpips') if k in ev.metrics}
+           if color_corrected else {}),
+        **({'model': {'type': trainer.spec.type, 'rasterize_mode': trainer.spec.rasterize_mode},
+            'pose_opt': cfg.train.pose_opt, 'appearance': cfg.train.appearance,
+            **trainer.correction_stats()}
+           if not trainer.spec.is_default or cfg.train.pose_opt or color_corrected else {}),
         'observed_coverage_final': curve[-1][1] if curve else 0.0,
         'observed_coverage_auc': auc([c[0] for c in curve], [c[1] for c in curve], horizon),
         'reconstruction_completeness': completeness,

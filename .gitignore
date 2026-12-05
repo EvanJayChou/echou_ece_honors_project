@@ -54,3 +54,8 @@ bags/
 # Splats built from bags (scripts/splat_from_bag.sh, gs_explore export/train)
 runs/
 splats/
+
+# Nerfstudio datasets (gs_explore export-ns: images, depth, transforms.json) and
+# retrain outputs (gs_explore retrain --out results/<run>)
+ns/
+results/
