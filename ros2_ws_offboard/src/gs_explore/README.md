@@ -34,6 +34,8 @@ replay      run the onboard planner open-loop over a run    (GPU for gaussmi; CP
 view        browse a splat .ply in a web browser            (GPU renders; any browser views)
 export-ns   run package -> Nerfstudio dataset (splatfacto)  (any machine)
 eval-splat  score any 3DGS .ply on the held-out keyframes   (GPU; e.g. splatfacto's)
+eval-map    a splat as a map: photometric, depth + geometry vs the GLIM map, figures (GPU; headless)
+map-ablation  flatten / prune / depth_sup arms: train + eval-map each, one table (GPU; batch Job)
 ```
 
 The onboard node: `python -m gs_explore.ros.explorer_node --config <onboard*.yaml> [--out DIR] [--auto-start] [--shadow]` (or `ros2 run gs_explore explorer_node ...` after `scripts/build.sh offboard`).
@@ -148,6 +150,48 @@ scripts/splat_ablation.sh --final          # jetson_best at 30k -> splats/<run>_
 
 Arms: baseline (`jetson_hq.yaml`), +anti-aliasing, +pose, +exposure, +2DGS, all 3DGS options, 2DGS + pose + exposure. Each arm is a config generated from `jetson_hq.yaml` (`splats/ablation_<run>/configs/`) with `eval.pose_refine_iters: 200` and its step schedules compressed to the shorter budget. The table has held-out PSNR/SSIM (raw, colour-corrected, pose-refined, both), training time, Gaussians, peak GPU memory (PyTorch) and peak system RAM (`tegrastats`).
 
+### Map-quality options: flatten, prune, LiDAR depth (all off by default)
+
+For floaters, needles along camera rays and doubled walls in the global map. Each is a config section; with all three off, training is unchanged (the loss is computed in the same order).
+
+| Section | What it does |
+|---|---|
+| `flatten` (`enabled`, `weight` 100, `aniso_weight` 10, `aniso_ratio` 10) | `weight * mean(min axis scale, m)` pushes each Gaussian to a disc on the surface; `aniso_weight * mean(relu(max/mid - aniso_ratio))` penalizes needles. 3DGS only. With indoor seeds at 0.5–3 cm, the min-scale term starts at ~0.5–3 (5–10x the photometric loss) and fades as the axis flattens |
+| `depth_sup` (`enabled`, `weight` 0.1, `point_size_m`, `max_splat_px`, `max_depth_m`) | L1 of rendered depth vs the run's `map.ply` (GLIM) projected into each keyframe with a z-buffer (`core/lidar.py`), LiDAR pixels only. Separate from `train.loss.lambda_depth` (OAK-D stereo depth). Offline only |
+| `prune` (`enabled`, `every` 1000, `start_iter`, `stop_iter`, `min_opacity` 0.01, `min_views` 3, `visibility_min_weight` 0.1, `max_world_scale` 0.05, `max_aniso` 20, `lidar_floaters` false, `lidar_dist` 0.15, `opacity_reset_every` 3000) | Every `every` steps removes Gaussians that are faint, seen in fewer than `min_views` training views (a full visibility pass, `core/visibility.py`: summed blending weight >= `visibility_min_weight` in a view), longer than `max_world_scale` x scene scale, needle-shaped, or (opt.) farther than `lidar_dist` from the GLIM map. Opacity resets (to 2 x `min_opacity`) for MCMC / no strategy; `strategy: default` resets itself. Per-criterion counts: `prune_log.jsonl` and `metrics.json` `prune`. Offline only; `null` disables a criterion |
+
+Every loss term's mean is logged per chunk (`loss_terms.jsonl` from `train`; `loss_*` columns in `retrain`'s `train_log.csv`).
+
+**On the Jetson** (host, robot stack stopped; unattended, re-runnable):
+
+```bash
+scripts/map_ablation.sh --background       # check (tests + GPU selftest), eval-map of the existing
+                                           # splats/<run>, then 5 arms x 7000 iterations (~3 h)
+scripts/map_ablation.sh status             # progress; the table when it's there
+scripts/map_ablation.sh eval <splat dir>   # eval-map of any splat trained on the same run + config
+```
+
+Defaults: `--run rover_20261203_184208_hq`, `--base config/jetson_hq.yaml`, `--iters 7000`. Results in `splats/map_ablation_<run>/`: `results.md` (the table), `baseline_full/` (the existing 30k splat, same metrics), `<arm>/eval/metrics.md` + `figures/`. Steps run alone too: `check`, `baseline`, `run`. Delete `check.ok` there to re-run the check after code changes.
+
+The commands underneath (any GPU machine with the package):
+
+```bash
+python -m gs_explore eval-map --config <cfg> --run runs/<run> --splat splats/<run> --out splats/<run>/eval_map
+#   [--lidar <glim_map.pcd|.ply>] [--no-lpips] [--no-figures]: metrics.json, metrics.md, figures/*.png
+python -m gs_explore map-ablation --base <cfg> --run runs/<run> --out ablations/<run> [--iters 15000]
+#   arms baseline flatten prune flatten_prune flatten_prune_depth -> ablations/<run>/results.md
+```
+
+On NRP (one GPU pod per arm; results under `ablation/<run>/` in the store, `results.md` is the table):
+
+```bash
+kubectl -n $NRP_NAMESPACE create configmap gs-mapabl-base --from-file=offline.yaml=<base cfg>
+python3 deploy/nrp/render_job.py map-ablation --run-id <run> --offline-cm gs-mapabl-base \
+    --onboard-cm <onboard cm> [--iters 15000] | kubectl -n $NRP_NAMESPACE apply -f -
+```
+
+Each pod must fit in the 1 h pod limit: keep the base config's `train.wall_clock_limit_s` around 2400 s or lower (training + the prune visibility passes), leaving room for eval-map. A limit hit pushes the checkpoint; delete and re-apply the Job to continue. `python -m gs_explore map-ablation ... --store <url> --table-only` rebuilds the table.
+
 ## A reference reconstructor: Nerfstudio splatfacto
 
 Same data, same held-out keyframes, same renderer and metrics as `train`; only the training differs. So it answers whether our trainer or the capture limits quality, and for the benchmark it's a second reconstructor (every arm through the same one, same settings).
@@ -183,6 +227,7 @@ The tests never call gsplat: it needs CUDA, even on its PyTorch reference path. 
 | Trainer loop, appending Gaussians, checkpoint resume, determinism, retrain outputs/idempotency/timeout, replay with both backends | Tested here with the stand-in renderer |
 | Splat-quality options: config rules (offline only; 2DGS needs DefaultStrategy, no anti-aliasing), `model.json` and rasterizer dispatch in train / eval-splat / viewer / proxy-eval, pose and colour corrections (identity at start, gradients, schedules, exact checkpoint resume, refined `cameras.json`), colour-corrected and pose-refined held-out metrics, 2DGS losses with their start steps, surfel orientation from depth | Tested here with the stand-in renderers (`fake_render`, `fake_render_2dgs`) |
 | 2DGS with gsplat's own `DefaultStrategy` (densification on `gradient_2dgs`, the Gaussian cap) | Tested here on CPU when gsplat's Python code is installed (`pip install --no-deps` with `BUILD_NO_CUDA=1`); skipped otherwise |
+| Map-quality options (flatten / prune / depth_sup), eval-map, map-ablation (local and store mode) | Config rules, LiDAR projection, PCD reading, geometry metrics and arm configs checked here with NumPy; the torch tests in `test/test_map_options.py` are **written but not yet run** (no PyTorch on the machine they were written on) |
 | GauSS-MI update and information | Tested against a brute-force computation of the same formulas |
 | NRP stages through a local store (prep, retrain, proxy-eval, idempotency); S3 store against a fake client | Tested here (CPU) |
 | Job manifests and rule checks (`nrp_batch.sh --dry-run`, rejected bad manifests) | Checked here |

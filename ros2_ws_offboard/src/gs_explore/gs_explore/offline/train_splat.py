@@ -46,7 +46,8 @@ from gs_explore.core.keyframes import (KeyframeSelector, laplacian_variance, sel
 from gs_explore.core.metrics import fit_affine_color, psnr, ssim
 from gs_explore.core.render import RenderFn, write_model_spec
 from gs_explore.core.runpkg import RunPackage, _cv2
-from gs_explore.core.trainer import Trainer, views_from_package
+from gs_explore.core.trainer import (Trainer, attach_lidar_map, prune_summary,
+                                     views_from_package)
 
 log = logging.getLogger(__name__)
 
@@ -76,6 +77,7 @@ def train_splat(cfg: Config, run_dir: Path, out_dir: Path, seed: int = 0,
 
     trainer = Trainer(cfg, device, render_fn, total_iters=total, generator=gen)
     trainer.add_views(views_from_package(run, train_idx, cfg, device))
+    attach_lidar_map(trainer, run)
     ckpt = out / 'checkpoint.pt'
     if ckpt.is_file():
         trainer.load_checkpoint(ckpt)
@@ -95,11 +97,14 @@ def train_splat(cfg: Config, run_dir: Path, out_dir: Path, seed: int = 0,
             w.writerow([trainer.step_count, f'{st.loss_mean:.6f}', st.num_gaussians,
                         f'{st.seconds:.1f}', f'{st.iters / max(st.seconds, 1e-9):.2f}'])
             fh.flush()
+            with open(out / 'loss_terms.jsonl', 'a') as tf:      # each loss term's mean
+                tf.write(json.dumps({'step': trainer.step_count, **st.loss_terms}) + '\n')
             tmp = ckpt.with_suffix('.pt.tmp')
             trainer.save_checkpoint(tmp)
             os.replace(tmp, ckpt)
-            log.info('step %d/%d  loss %.4f  gaussians %d  %.1f it/s', trainer.step_count, total,
-                     st.loss_mean, st.num_gaussians, st.iters / max(st.seconds, 1e-9))
+            log.info('step %d/%d  loss %.4f  gaussians %d  %.1f it/s  [%s]', trainer.step_count,
+                     total, st.loss_mean, st.num_gaussians, st.iters / max(st.seconds, 1e-9),
+                     ' '.join(f'{k} {v:.4g}' for k, v in st.loss_terms.items()))
 
     save_ply(trainer.params, out / 'point_cloud.ply')
     write_model_spec(trainer.spec, out / 'point_cloud.ply', cfg.model.sh_degree)
@@ -114,6 +119,9 @@ def train_splat(cfg: Config, run_dir: Path, out_dir: Path, seed: int = 0,
         'model': {'type': trainer.spec.type, 'rasterize_mode': trainer.spec.rasterize_mode},
         'pose_opt': cfg.train.pose_opt, 'appearance': cfg.train.appearance,
         'iters': trainer.step_count, 'num_gaussians': trainer.num_gaussians,
+        'holdout_every': holdout_every,
+        'map_options': {'flatten': cfg.flatten.enabled, 'prune': cfg.prune.enabled,
+                        'depth_sup': cfg.depth_sup.enabled},
         'num_train_keyframes': len(train_idx), 'num_test_views': len(rows),
         **summarize(rows, refine_iters),
         'train_time_s': round(_logged_train_seconds(log_path), 1),
@@ -126,6 +134,9 @@ def train_splat(cfg: Config, run_dir: Path, out_dir: Path, seed: int = 0,
     }
     if trainer.capped:
         metrics['capped_gaussians'] = trainer.capped
+    if trainer.prune_log:
+        metrics['prune'] = prune_summary(trainer.prune_log)
+        (out / 'prune_log.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in trainer.prune_log))
     (out / 'metrics.json').write_text(json.dumps(metrics, indent=2))
     (out / 'config.resolved.yaml').write_text(yaml.safe_dump(cfg.to_dict(), sort_keys=False))
     (out / 'DONE').write_text('')

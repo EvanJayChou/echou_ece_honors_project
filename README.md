@@ -36,7 +36,8 @@ TBD
 
 - [Project Reproduction guide](docs/reproduction.md) if you are interested in reproducing our project.
 - [ROS 2 testing guide](docs/ros2_testing.md) for Livox Mid-360, OAK-D Pro camera/IMU, teleop, SLAM, and frontier exploration tests.
-- [Launch scripts & troubleshooting](docs/full_stage_testing.md) for the one-command launchers in [`scripts/`](scripts).
+- [Scripts reference](docs/scripts.md): what every launcher in [`scripts/`](scripts) does, where to run it, and typical sequences.
+- [Startup & troubleshooting](docs/full_stage_testing.md): startup timing, logs and diagnostics.
 - [GLIM guide](docs/glim.md) for 3D LiDAR-inertial SLAM onboard, raw-sensor recording, and offline mapping on a workstation.
 - [Docker guide](docs/docker.md) for building and running the whole stack as a container on the Jetson Orin Nano.
 - [Software Systems documentation](docs/software_systems.md) for learning about our software architectures and systems.

@@ -79,13 +79,7 @@ ros2 launch robot_slam glim.launch.py use_gpu:=false  # CPU configs, see the cav
 
 ### Teleop + mapping in one script
 
-```bash
-scripts/teleop_glim.sh             # LiDAR + VESC + GLIM, keyboard teleop in this terminal
-scripts/teleop_glim.sh --joy       # Logitech F710 instead of the keyboard
-scripts/teleop_glim.sh --record    # also record LiDAR/IMU/TF/odom (record.sh --no-images)
-scripts/teleop_glim.sh --cpu       # use_gpu:=false
-scripts/teleop_glim.sh --headless  # no teleop; drive from another terminal
-```
+`scripts/teleop_glim.sh` runs LiDAR + VESC + GLIM with keyboard teleop in one command (options: [scripts.md](scripts.md#teleop_glimsh-dev-container)).
 
 Keep the rover still until the script reports `/glim_ros/odom` publishing (GLIM estimates the initial IMU state from the first frames). Ctrl+C (or `q` in keyboard teleop) stops driving and the sensors, then waits up to 90 s for GLIM to optimize and save. The dump goes to `maps/custom/glim_<date>_<time>/` on the host (`ros_data/maps/custom/` in the container), not `/tmp`, so it survives reboots; `GLIM_DUMP_PATH` overrides it. It doesn't start the OAK-D, EKF or slam_toolbox.
 

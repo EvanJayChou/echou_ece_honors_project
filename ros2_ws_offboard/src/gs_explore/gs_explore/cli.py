@@ -12,6 +12,8 @@
   view        browse a splat .ply in a web browser            (GPU renders; any browser views)
   export-ns   run package -> Nerfstudio dataset (splatfacto)  (any machine)
   eval-splat  score any 3DGS .ply on the held-out keyframes   (GPU; e.g. splatfacto's)
+  eval-map    a splat as a map: photometric, depth and geometry vs the GLIM map, figures (GPU)
+  map-ablation  train + eval-map per flatten / prune / depth_sup arm, one table (GPU; batch)
 
 The live onboard planner is a ROS 2 node: python -m gs_explore.ros.explorer_node.
 
@@ -177,6 +179,22 @@ def _cmd_eval_splat(a) -> int:
     return EXIT_OK
 
 
+def _cmd_eval_map(a) -> int:
+    from gs_explore.offline.eval_map import run_from_args
+
+    m = run_from_args(a)
+    g = m['geometry_visible']
+    print(f"psnr_cc {m['photometric'].get('psnr_cc_mean')}  depth abs_rel {m['depth']['abs_rel']}  "
+          f"chamfer {g['chamfer_m']}  F@5cm {g['fscore_5cm']}  -> {a.out}/metrics.md")
+    return EXIT_OK
+
+
+def _cmd_map_ablation(a) -> int:
+    from gs_explore.offline.map_ablation import run_from_args
+
+    return run_from_args(a)
+
+
 def _cmd_view(a) -> int:
     from gs_explore.viewer import serve
 
@@ -321,6 +339,14 @@ def build_parser() -> argparse.ArgumentParser:
     es.add_argument('--device', default=None)
     es.add_argument('--lpips', action='store_true', help='also LPIPS (needs the lpips package)')
     es.set_defaults(func=_cmd_eval_splat)
+
+    from gs_explore.offline import eval_map as _eval_map, map_ablation as _map_ablation
+    em = sub.add_parser('eval-map', help='evaluate a splat as a map against the GLIM cloud (headless)')
+    _eval_map.add_arguments(em)
+    em.set_defaults(func=_cmd_eval_map)
+    ma = sub.add_parser('map-ablation', help='flatten / prune / depth_sup ablation: train + eval-map per arm')
+    _map_ablation.add_arguments(ma)
+    ma.set_defaults(func=_cmd_map_ablation)
 
     v = sub.add_parser('view', help='browse a splat .ply in a web browser (rendered with gsplat here)')
     v.add_argument('ply', help='.ply, or a directory with map_final.ply / point_cloud.ply / map_latest.ply')

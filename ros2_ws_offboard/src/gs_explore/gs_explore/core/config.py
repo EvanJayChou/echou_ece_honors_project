@@ -154,6 +154,56 @@ class TrainCfg:
 
 
 @dataclass
+class FlattenCfg:
+    """Surface-aligned Gaussians (3dgs only; trainer._flatten_terms). Off by default.
+
+    loss_flat  = weight * mean_i min_k exp(s_ik)                       (meters)
+    loss_aniso = aniso_weight * mean_i relu(max_k exp(s_ik) / mid_k exp(s_ik) - aniso_ratio)
+
+    Magnitudes: indoor seeds start at ~0.5-3 cm per axis, so with weight 100 loss_flat
+    starts near 0.5-3, about 5-10x the photometric loss (~0.1-0.3), and fades on its own
+    as the thinnest axis shrinks (1 mm -> 0.1). Its gradient wrt the log-scale is
+    exp(s_min), so it vanishes as the axis flattens: no clamp needed."""
+    enabled: bool = False
+    weight: float = 100.0
+    aniso_weight: float = 10.0
+    aniso_ratio: float = 10.0
+
+
+@dataclass
+class DepthSupCfg:
+    """L1 between rendered (expected) depth and the GLIM map (map.ply) projected into each
+    training keyframe with a z-buffer, valid LiDAR pixels only. Offline only. Off by default."""
+    enabled: bool = False
+    weight: float = 0.1
+    point_size_m: float = 0.05          # map points are splatted this wide (export.map_voxel_m)
+    max_splat_px: int = 4               # cap on a point's footprint radius in pixels
+    max_depth_m: float = 20.0
+
+
+@dataclass
+class PruneCfg:
+    """Extra pruning every `every` steps (trainer._prune). Offline only. Off by default.
+    A criterion set to null is skipped."""
+    enabled: bool = False
+    every: int = 1000
+    start_iter: int = 1000
+    stop_iter: Optional[int] = None     # None = to the end of training
+    min_opacity: Optional[float] = 0.01                 # a) opacity below
+    min_views: Optional[int] = 3                        # b) contributes to fewer training views
+    # visible in a view = summed blending weight (alpha * T over all pixels) >= this
+    visibility_min_weight: float = 0.1
+    visibility_batch: int = 4           # training views rendered per gsplat call
+    max_world_scale: Optional[float] = 0.05             # c) longest axis > this x scene scale
+    max_aniso: Optional[float] = 20.0                   # d) longest / middle axis above
+    lidar_floaters: bool = False                        # e) farther than lidar_dist from map.ply
+    lidar_dist: float = 0.15
+    # Opacity reset to 2 x min_opacity (gsplat's DefaultStrategy convention), for strategies
+    # without one (mcmc, none). strategy default already resets (strategy.params.reset_every).
+    opacity_reset_every: Optional[int] = 3000
+
+
+@dataclass
 class ProxyCfg:
     """Per-voxel directional view counts (core/proxy.py): the no-GPU fallback."""
     voxel_m: float = 0.10
@@ -304,6 +354,10 @@ class Config:
     model: ModelCfg = field(default_factory=ModelCfg)
     strategy: StrategyCfg = field(default_factory=StrategyCfg)
     train: TrainCfg = field(default_factory=TrainCfg)
+    # map-quality options (all off by default)
+    flatten: FlattenCfg = field(default_factory=FlattenCfg)
+    depth_sup: DepthSupCfg = field(default_factory=DepthSupCfg)
+    prune: PruneCfg = field(default_factory=PruneCfg)
     # online
     uncertainty: Optional[UncertaintyCfg] = None
     planner: Optional[PlannerCfg] = None
@@ -444,6 +498,7 @@ def _validate(cfg: Config) -> None:
     if cfg.strategy.type not in ('mcmc', 'default', 'none'):
         raise ConfigError("strategy.type must be 'mcmc', 'default' or 'none'")
     _validate_quality_options(cfg)
+    _validate_map_options(cfg)
     if cfg.model.sh_degree < 0 or cfg.model.sh_degree > 4:
         raise ConfigError('model.sh_degree must be in 0..4')
     if cfg.camera.image_downscale < 1:
@@ -516,6 +571,41 @@ def _validate_quality_options(cfg: Config) -> None:
                               "'gradient_2dgs' (or omitted)")
     elif cfg.strategy.params.get('key_for_gradient', 'means2d') != 'means2d':
         raise ConfigError("strategy.params.key_for_gradient 'gradient_2dgs' needs model.type 2dgs")
+
+
+def _validate_map_options(cfg: Config) -> None:
+    """flatten / depth_sup / prune."""
+    f, d, p = cfg.flatten, cfg.depth_sup, cfg.prune
+    for where, v in (('flatten.weight', f.weight), ('flatten.aniso_weight', f.aniso_weight),
+                     ('depth_sup.weight', d.weight)):
+        if v < 0:
+            raise ConfigError(f'{where} must be >= 0')
+    if f.aniso_ratio < 1:
+        raise ConfigError('flatten.aniso_ratio must be >= 1')
+    if f.enabled and cfg.model.type == '2dgs':
+        raise ConfigError('flatten is for model.type 3dgs (2DGS surfels are flat already)')
+    if d.point_size_m <= 0 or d.max_splat_px < 0 or d.max_depth_m <= 0:
+        raise ConfigError('depth_sup: point_size_m and max_depth_m must be > 0, max_splat_px >= 0')
+    if p.every < 1 or p.start_iter < 0 or p.visibility_batch < 1 or p.lidar_dist <= 0:
+        raise ConfigError('prune: every and visibility_batch must be >= 1, start_iter >= 0, '
+                          'lidar_dist > 0')
+    if p.stop_iter is not None and p.stop_iter < p.start_iter:
+        raise ConfigError('prune.stop_iter must be >= prune.start_iter')
+    for where, v, lo, hi in (('prune.min_opacity', p.min_opacity, 0.0, 0.5),
+                             ('prune.max_world_scale', p.max_world_scale, 0.0, None),
+                             ('prune.max_aniso', p.max_aniso, 1.0, None),
+                             ('prune.opacity_reset_every', p.opacity_reset_every, 0, None)):
+        if v is not None and (v <= lo or (hi is not None and v >= hi)):
+            raise ConfigError(f'{where} must be > {lo}' + (f' and < {hi}' if hi is not None else ''))
+    if p.min_views is not None and p.min_views < 1:
+        raise ConfigError('prune.min_views must be >= 1')
+    if p.visibility_min_weight <= 0:
+        raise ConfigError('prune.visibility_min_weight must be > 0')
+    if cfg.mode == 'online':
+        # the run package's map.ply and every training view are offline-only inputs
+        for where, on in (('depth_sup.enabled', d.enabled), ('prune.enabled', p.enabled)):
+            if on:
+                raise ConfigError(f'{where} is offline-only')
 
 
 def load_config(path: Union[str, Path], expect_mode: Optional[str] = None) -> Config:

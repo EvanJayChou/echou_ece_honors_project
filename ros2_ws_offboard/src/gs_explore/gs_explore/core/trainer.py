@@ -17,14 +17,24 @@ Offline-only options (config.py rejects them online), all off by default:
   train.appearance affine   per-keyframe 3x3 + bias colour transform on the render (loss
                             only), optimized like a 1x1x1 bilateral grid from
                             examples/lib_bilagrid.py, with an L2 pull to identity
+
+Map-quality options (config sections flatten / depth_sup / prune), all off by default:
+  flatten     min-scale loss (Gaussians -> surface discs) + anisotropy penalty (no needles)
+  depth_sup   L1 of rendered depth vs the GLIM map projected into each keyframe (offline)
+  prune       every prune.every steps remove Gaussians that are faint, seen in too few
+              training views (core/visibility.py), too large, needle-shaped, or (optional)
+              far from the GLIM map; plus opacity resets for mcmc / none. Each step's
+              per-criterion counts are in Trainer.prune_log (offline)
+Every loss term's mean is reported per step() in StepStats.loss_terms.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import math
+import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
@@ -39,6 +49,9 @@ from gs_explore.core.geometry import drop_depth_edges, invert_pose
 from gs_explore.core.metrics import ssim
 from gs_explore.core.render import ModelSpec, RenderFn, model_render_fn
 from gs_explore.core.runpkg import Intrinsics, resize_image
+from gs_explore.core.visibility import anisotropy, sorted_scales, view_stats
+
+log = logging.getLogger(__name__)
 
 
 class TrainingTimeout(RuntimeError):
@@ -58,6 +71,7 @@ class TrainView:
     depth_np: np.ndarray
     K_np: np.ndarray
     T_np: np.ndarray
+    lidar_depth: Optional[torch.Tensor] = None   # (H, W) meters, 0 = none (depth_sup only)
 
     @property
     def height(self) -> int:
@@ -85,12 +99,20 @@ def make_view(rgb: np.ndarray, depth_m: np.ndarray, intr: Intrinsics, T_world_ca
 
 def views_from_package(pkg, indices: Sequence[int], cfg: Config, device,
                        T_fix: Optional[np.ndarray] = None) -> List[TrainView]:
-    """Load frames of a RunPackage as TrainViews (optionally re-framed: T_fix @ T_world_cam)."""
+    """Load frames of a RunPackage as TrainViews (optionally re-framed: T_fix @ T_world_cam).
+    With depth_sup.enabled each view also gets the package's map.ply projected into it."""
+    from gs_explore.core.lidar import lidar_depth_for, transform_cloud
+
+    pts = transform_cloud(pkg.map_points(), T_fix) if cfg.depth_sup.enabled else None
     out = []
     for i in indices:
         T = pkg.frames[i].T_world_cam if T_fix is None else T_fix @ pkg.frames[i].T_world_cam
-        out.append(make_view(pkg.load_rgb(i), pkg.load_depth_m(i), pkg.intrinsics, T,
-                             cfg.camera.image_downscale, device, pkg.frames[i].stamp_ns))
+        v = make_view(pkg.load_rgb(i), pkg.load_depth_m(i), pkg.intrinsics, T,
+                      cfg.camera.image_downscale, device, pkg.frames[i].stamp_ns)
+        if pts is not None:
+            d = lidar_depth_for(pts, v.K_np, v.T_np, v.width, v.height, cfg.depth_sup)
+            v.lidar_depth = torch.as_tensor(d, dtype=torch.float32, device=device)
+        out.append(v)
     return out
 
 
@@ -101,6 +123,7 @@ class StepStats:
     loss_mean: float = float('nan')
     hit_time_limit: bool = False
     num_gaussians: int = 0
+    loss_terms: Dict[str, float] = field(default_factory=dict)   # per-term means
 
 
 def _make_strategy(cfg: Config):
@@ -161,6 +184,26 @@ def apply_affine_color(rgb: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
     return rgb @ A.T + delta[:, 3]
 
 
+def prune_summary(prune_log: List[dict]) -> dict:
+    """Totals of Trainer.prune_log: Gaussians removed per criterion, steps, resets."""
+    prunes = [e for e in prune_log if e.get('event') == 'prune']
+    by: Dict[str, int] = {}
+    for e in prunes:
+        for k, n in e['removed_by'].items():
+            by[k] = by.get(k, 0) + n
+    return {'prune_steps': len(prunes), 'removed_total': sum(e['removed'] for e in prunes),
+            'removed_by': by, 'opacity_resets': sum(e.get('event') == 'opacity_reset'
+                                                    for e in prune_log),
+            'seconds': round(sum(e.get('seconds', 0.0) for e in prunes), 1)}
+
+
+def attach_lidar_map(trainer: 'Trainer', pkg) -> None:
+    """prune.lidar_floaters: give the trainer the run package's GLIM map (its world frame)."""
+    p = trainer.cfg.prune
+    if p.enabled and p.lidar_floaters:
+        trainer.set_lidar_map(pkg.map_points())
+
+
 class Trainer:
     def __init__(self, cfg: Config, device, render_fn: Optional[RenderFn] = None,
                  total_iters: Optional[int] = None, generator: Optional[torch.Generator] = None):
@@ -186,6 +229,9 @@ class Trainer:
         self.pose_deltas: Optional[torch.nn.Parameter] = None      # (V, 9)
         self.color_deltas: Optional[torch.nn.Parameter] = None     # (V, 3, 4)
         self.view_optimizers: Dict[str, torch.optim.Optimizer] = {}
+        self._terms: Dict[str, torch.Tensor] = {}    # loss terms of the last _loss()
+        self.prune_log: List[dict] = []              # one entry per prune / reset step
+        self._lidar_tree = None                      # prune.lidar_floaters (set_lidar_map)
 
     # ── data ──
     @property
@@ -439,15 +485,16 @@ class Trainer:
         t, mcfg = self.cfg.train, self.cfg.model
         sh_deg = min(self.step_count // t.sh_degree_interval, mcfg.sh_degree)
         need_depth = t.loss.lambda_depth > 0
+        lidar_sup = self.cfg.depth_sup.enabled and v.lidar_depth is not None
         absgrad = bool(getattr(self.strategy, 'absgrad', False))
         kw = {}
         if self.spec.type == '2dgs':
             # simple_trainer_2dgs.py: depth is always rendered (normals from depth)
-            mode = 'RGB+ED' if need_depth else 'RGB+D'
+            mode = 'RGB+ED' if need_depth or lidar_sup else 'RGB+D'
             if t.loss.lambda_dist > 0:
                 kw['distloss'] = True
         else:
-            mode = 'RGB+ED' if need_depth else 'RGB'
+            mode = 'RGB+ED' if need_depth or lidar_sup else 'RGB'
         renders, alphas, info = self.render(self._train_viewmat(i, v)[None], v.K[None],
                                             v.width, v.height, sh_degree=sh_deg,
                                             render_mode=mode, absgrad=absgrad, **kw)
@@ -457,19 +504,44 @@ class Trainer:
         gt = v.rgb.float() / 255.0
         l1 = (rgb - gt).abs().mean()
         loss = (1 - t.loss.lambda_dssim) * l1 + t.loss.lambda_dssim * (1 - ssim(rgb, gt))
+        terms = {'photo': loss}
         if need_depth:
             valid = v.depth > 0
             if valid.any():
-                loss = loss + t.loss.lambda_depth * (renders[0, ..., 3] - v.depth)[valid].abs().mean()
+                terms['depth'] = t.loss.lambda_depth * (renders[0, ..., 3] - v.depth)[valid].abs().mean()
+                loss = loss + terms['depth']
+        if lidar_sup:
+            valid = v.lidar_depth > 0
+            if valid.any():
+                terms['depth_sup'] = self.cfg.depth_sup.weight * (
+                    renders[0, ..., 3] - v.lidar_depth)[valid].abs().mean()
+                loss = loss + terms['depth_sup']
         if self.spec.type == '2dgs':
-            loss = loss + self._2dgs_regularizers(alphas, info)
+            terms['2dgs_reg'] = self._2dgs_regularizers(alphas, info)
+            loss = loss + terms['2dgs_reg']
         if self.color_deltas is not None and t.appearance_reg > 0:
-            loss = loss + t.appearance_reg * self.color_deltas[i].pow(2).mean()
+            terms['appearance_reg'] = t.appearance_reg * self.color_deltas[i].pow(2).mean()
+            loss = loss + terms['appearance_reg']
         if self.cfg.strategy.type == 'mcmc':
             s = self.cfg.strategy
-            loss = (loss + s.opacity_reg * torch.sigmoid(self.params['opacities']).mean()
-                    + s.scale_reg * torch.exp(self.params['scales']).mean())
+            reg_o = s.opacity_reg * torch.sigmoid(self.params['opacities']).mean()
+            reg_s = s.scale_reg * torch.exp(self.params['scales']).mean()
+            loss = loss + reg_o + reg_s                # same order as before (bit-identical)
+            terms['mcmc_reg'] = reg_o.detach() + reg_s.detach()
+        if self.cfg.flatten.enabled and self.num_gaussians:
+            terms.update(self._flatten_terms())
+            loss = loss + terms['flat'] + terms['aniso']
+        self._terms = terms
         return loss, info
+
+    def _flatten_terms(self) -> Dict[str, torch.Tensor]:
+        """flatten.weight * mean min-axis scale (m), flatten.aniso_weight * mean
+        relu(longest / middle axis - aniso_ratio)."""
+        f = self.cfg.flatten
+        s = sorted_scales(self.params['scales'])
+        ratio = s[:, 2] / s[:, 1].clamp_min(1e-12)
+        return {'flat': f.weight * s[:, 0].mean(),
+                'aniso': f.aniso_weight * torch.relu(ratio - f.aniso_ratio).mean()}
 
     def _2dgs_regularizers(self, alphas: torch.Tensor, info: dict) -> torch.Tensor:
         """Normal consistency and distortion, as gsplat's simple_trainer_2dgs.py (each off
@@ -491,6 +563,7 @@ class Trainer:
         t0 = time.monotonic()
         stats = StepStats()
         total = 0.0
+        term_sums: Dict[str, torch.Tensor] = {}
         for _ in range(n):
             if time_limit_s is not None and time.monotonic() - t0 > time_limit_s:
                 if raise_on_timeout:
@@ -523,12 +596,116 @@ class Trainer:
                                                  self.step_count, info, lr=means_lr)
             self._limit_shapes()
             self.step_count += 1
+            self._prune_and_reset()
             stats.iters += 1
             total += float(loss.item())
+            for k, v in self._terms.items():
+                term_sums[k] = term_sums.get(k, 0.0) + v.detach()
         stats.seconds = time.monotonic() - t0
         stats.loss_mean = total / stats.iters if stats.iters else float('nan')
+        stats.loss_terms = {k: float(v) / stats.iters for k, v in term_sums.items()}
         stats.num_gaussians = self.num_gaussians
         return stats
+
+    # ── pruning (prune.*; offline) ──
+    def set_lidar_map(self, points: np.ndarray) -> None:
+        """The GLIM map, in the training views' world frame, for prune.lidar_floaters."""
+        from scipy.spatial import cKDTree
+
+        self._lidar_tree = cKDTree(np.asarray(points, dtype=np.float64))
+
+    def view_counts(self, min_weight: Optional[float] = None, batch: Optional[int] = None):
+        """core/visibility.view_stats over the training views at their (corrected) poses."""
+        p = self.cfg.prune
+        vm = torch.stack([self._train_viewmat(i, v).detach() for i, v in enumerate(self.views)])
+        Ks = torch.stack([v.K for v in self.views])
+        v0 = self.views[0]
+        return view_stats(self.render_fn, self.params, vm, Ks, v0.width, v0.height,
+                          p.visibility_min_weight if min_weight is None else min_weight,
+                          p.visibility_batch if batch is None else batch)
+
+    def _prune_and_reset(self) -> None:
+        p, s = self.cfg.prune, self.step_count
+        if not p.enabled:
+            return
+        if s >= p.start_iter and (p.stop_iter is None or s <= p.stop_iter) and s % p.every == 0:
+            self._prune()
+        # resets need a full interval to recover before the end (gsplat stops them at
+        # refine_stop_iter for the same reason); DefaultStrategy resets on its own
+        r = p.opacity_reset_every
+        if (r and self.cfg.strategy.type != 'default' and s % r == 0 and self.total_iters
+                and s + r <= self.total_iters and (p.stop_iter is None or s <= p.stop_iter)):
+            self._reset_opacity()
+
+    @torch.no_grad()
+    def _prune_masks(self) -> Dict[str, torch.Tensor]:
+        """Per criterion, in order a-e, a bool (N,) of Gaussians it would remove."""
+        p = self.cfg.prune
+        crit: Dict[str, torch.Tensor] = {}
+        if p.min_opacity is not None:
+            crit['opacity'] = torch.sigmoid(self.params['opacities']) < p.min_opacity
+        if p.min_views is not None:
+            with torch.enable_grad():
+                vs = self.view_counts()
+            crit['views'] = vs.views < p.min_views
+        log_s = self.params['scales']
+        if p.max_world_scale is not None:
+            crit['scale'] = torch.exp(log_s).max(-1).values > p.max_world_scale * self.scene_scale
+        if p.max_aniso is not None:
+            crit['aniso'] = anisotropy(log_s, surfel=self.spec.type == '2dgs') > p.max_aniso
+        if p.lidar_floaters:
+            if self._lidar_tree is None:
+                raise RuntimeError('prune.lidar_floaters needs Trainer.set_lidar_map() first')
+            d, _ = self._lidar_tree.query(self.params['means'].detach().cpu().numpy(), k=1,
+                                          distance_upper_bound=p.lidar_dist)
+            crit['lidar'] = torch.as_tensor(~np.isfinite(d), device=log_s.device)
+        return crit
+
+    @torch.no_grad()
+    def _prune(self) -> None:
+        n0 = self.num_gaussians
+        if n0 == 0:
+            return
+        t0 = time.monotonic()
+        crit = self._prune_masks()
+        remove = torch.zeros(n0, dtype=torch.bool, device=self.params['means'].device)
+        removed_by = {}
+        for name, m in crit.items():       # attributed to the first criterion that hits
+            removed_by[name] = int((m & ~remove).sum())
+            remove |= m
+        entry = {'step': self.step_count, 'event': 'prune', 'before': n0,
+                 'removed': int(remove.sum()), 'removed_by': removed_by,
+                 'matched': {k: int(m.sum()) for k, m in crit.items()}}
+        if bool(remove.all()):
+            entry.update(removed=0, removed_by={k: 0 for k in removed_by},
+                         skipped='every Gaussian matched; nothing removed')
+            log.warning('prune at step %d would remove all %d Gaussians; skipped (matched: %s)',
+                        self.step_count, n0, entry['matched'])
+        elif entry['removed']:
+            if entry['removed'] > n0 // 2:
+                log.warning('prune at step %d removes %d of %d Gaussians (matched: %s): check the '
+                            'prune.* thresholds', self.step_count, entry['removed'], n0, entry['matched'])
+            remove_gaussians(self.params, self.optimizers, ~remove, self.strategy_state)
+        entry['after'] = self.num_gaussians
+        entry['seconds'] = round(time.monotonic() - t0, 2)
+        self.prune_log.append(entry)
+        log.info('prune step %d: %d -> %d (%s)', self.step_count, n0, entry['after'],
+                 ', '.join(f'{k} {v}' for k, v in removed_by.items()))
+
+    @torch.no_grad()
+    def _reset_opacity(self) -> None:
+        """Opacities clamped to 2 x prune.min_opacity and their Adam moments zeroed, as
+        gsplat's reset_opa: Gaussians the images don't support fade and are pruned."""
+        p = self.cfg.prune
+        value = 2.0 * (p.min_opacity if p.min_opacity is not None else 0.005)
+        op = self.params['opacities']
+        op.data.clamp_(max=math.log(value / (1.0 - value)))
+        st = self.optimizers['opacities'].state.get(op, {})
+        for k in ('exp_avg', 'exp_avg_sq'):
+            if k in st:
+                st[k].zero_()
+        self.prune_log.append({'step': self.step_count, 'event': 'opacity_reset', 'value': value})
+        log.info('opacity reset at step %d (to <= %.3f)', self.step_count, value)
 
     # ── checkpoints (online snapshots; staged NRP jobs) ──
     def save_checkpoint(self, path: Path) -> None:
@@ -545,6 +722,7 @@ class Trainer:
                             for k in self.view_optimizers},
             'view_optimizers': {k: o.state_dict() for k, o in self.view_optimizers.items()},
             'capped': self.capped,
+            'prune_log': self.prune_log,
         }, path)
 
     def load_checkpoint(self, path: Path) -> None:
@@ -561,6 +739,7 @@ class Trainer:
         self.gen.set_state(ck['gen_state'])
         self._perm = list(ck['perm'])
         self.capped = ck.get('capped', 0)
+        self.prune_log = list(ck.get('prune_log', []))
         saved = ck.get('view_params', {})
         if set(saved) != set(self.view_optimizers):
             raise ValueError(f'{path}: per-view parameters {sorted(saved)} != {sorted(self.view_optimizers)}')

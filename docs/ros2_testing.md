@@ -2,7 +2,7 @@
 
 How to build, bring up and verify each part of the rover stack: the sensors (Livox Mid-360, OAK-D Pro camera and IMU), keyboard and gamepad teleop, SLAM, and frontier exploration. Each test builds on the one before it, so work through them in order the first time.
 
-All launch scripts live in [`scripts/`](../scripts). See [full_stage_testing.md](full_stage_testing.md) for the script reference and troubleshooting.
+All launch scripts live in [`scripts/`](../scripts). See [scripts.md](scripts.md) for the script reference and [full_stage_testing.md](full_stage_testing.md) for troubleshooting.
 
 | Test | Rover | GPU machine |
 |------|-------|-------------|

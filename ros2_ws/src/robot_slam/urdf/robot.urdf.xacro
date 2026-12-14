@@ -17,7 +17,12 @@
   <joint name="oakd_joint" type="fixed">
     <parent link="base_link"/>
     <child link="oakd_link"/>
-    <origin xyz="0.15 0.0 0.25" rpy="0 0 0"/>
+    <!-- Calibrated 2026-12-13 against the Mid-360 (koide3 direct_visual_lidar_calibration,
+         6 static placements, bags/calib_20261213_150017/dvlc/result.yaml), relative to
+         lidar_joint below: the camera views 8.3° up. Was the estimate
+         xyz="0.15 0.0 0.25" rpy="0 0 0". Re-run scripts/calib_lidar_cam.sh if either
+         sensor is remounted, or if lidar_joint changes. -->
+    <origin xyz="0.0827 0.0275 0.2940" rpy="0.0336 -0.1440 -0.0102"/>
   </joint>
   <link name="oakd_link"/>
 

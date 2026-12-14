@@ -20,7 +20,8 @@ setup(
         # export + align: no torch, no GPU (runs on a laptop)
         'export': ['opencv-python-headless', 'rosbags>=0.10', 'scipy'],
         # NRP batch stages: retrain evaluation (LPIPS pulls in torch/torchvision), S3 store
-        'offline': ['opencv-python-headless', 'rosbags>=0.10', 'scipy', 'lpips', 'boto3'],
+        'offline': ['opencv-python-headless', 'rosbags>=0.10', 'scipy', 'lpips', 'boto3',
+                    'matplotlib'],   # matplotlib: eval-map figures (Agg, headless)
         # uploading bags to the NRP S3 bucket (gs-explore store put)
         's3': ['boto3'],
         # GPU training/rendering; the NRP image compiles gsplat itself instead

@@ -32,7 +32,8 @@ from gs_explore.core.metrics import (Lpips, ObservedCoverage, auc, crop_to_bound
                                      fit_affine_color, psnr, reconstruction_completeness, ssim)
 from gs_explore.core.render import RenderFn, write_model_spec
 from gs_explore.core.runpkg import RunPackage
-from gs_explore.core.trainer import Trainer, TrainView, views_from_package
+from gs_explore.core.trainer import (Trainer, TrainView, attach_lidar_map, prune_summary,
+                                     views_from_package)
 
 log = logging.getLogger(__name__)
 LOG_EVERY = 500
@@ -120,6 +121,7 @@ def retrain(cfg: Config, run_dir: Path, heldout_dir: Path, out_dir: Path, seed: 
     log.info('%s: %d keyframes of %d frames', run.run_id, len(kf_idx), len(run.frames))
     trainer = Trainer(cfg, device, render_fn, total_iters=cfg.train.iters, generator=gen)
     trainer.add_views(_views(run, kf_idx, cfg, device))
+    attach_lidar_map(trainer, run)
     train_log = []
     budget = cfg.train.wall_clock_limit_s
     t_train = time.monotonic()
@@ -129,7 +131,8 @@ def retrain(cfg: Config, run_dir: Path, heldout_dir: Path, out_dir: Path, seed: 
         st = trainer.step(n, time_limit_s=max(remaining, 0.0), raise_on_timeout=True)
         train_log.append({'step': trainer.step_count, 'loss': st.loss_mean,
                           'num_gaussians': st.num_gaussians,
-                          'elapsed_s': round(time.monotonic() - t_train, 2)})
+                          'elapsed_s': round(time.monotonic() - t_train, 2),
+                          **{f'loss_{k}': v for k, v in st.loss_terms.items()}})
         log.info('step %d/%d loss %.4f gaussians %d', trainer.step_count, cfg.train.iters,
                  st.loss_mean, st.num_gaussians)
     train_seconds = time.monotonic() - t_train
@@ -221,6 +224,9 @@ def retrain(cfg: Config, run_dir: Path, heldout_dir: Path, out_dir: Path, seed: 
         'total_time_s': round(time.monotonic() - t_start, 1),
         'alignment': {k: v for k, v in alignment.items() if k != 'T_ref_run'},
     }
+    if trainer.prune_log:
+        metrics['prune'] = prune_summary(trainer.prune_log)
+        (tmp / 'prune_log.jsonl').write_text(''.join(json.dumps(e) + '\n' for e in trainer.prune_log))
     (tmp / 'metrics.json').write_text(json.dumps(metrics, indent=2))
     _write_csv(tmp / 'per_view.csv', rows)
     _write_csv(tmp / 'train_log.csv', train_log)

@@ -250,7 +250,7 @@ All eight packages should appear.
 
 ## 10. First launch
 
-Work through the tests in order. [ros2_testing.md](ros2_testing.md) explains what to check at each step.
+Work through the tests in order. [ros2_testing.md](ros2_testing.md) explains what to check at each step. [scripts.md](scripts.md) describes every script and its options.
 
 ```bash
 cd ~/scout-survey-rover

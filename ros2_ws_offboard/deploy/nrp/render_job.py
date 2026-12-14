@@ -8,6 +8,13 @@ Stages (design §6.2), each a Job whose pods pull from the store, work, push, an
     prep        CPU    gs-explore prep        bag + GLIM dump -> run package (+ alignment)
     retrain     GPU    gs-explore retrain     one pod per seed (Indexed Job)
     proxy-eval  GPU    gs-explore proxy-eval  view-count proxy vs GauSS-MI on seed 0's splat
+    map-ablation GPU   gs-explore map-ablation one pod per arm (Indexed Job): train + eval-map,
+                                              results in ablation/<tag>/ (results.md: the table)
+        render_job.py map-ablation --run-id ID --offline-cm CM --onboard-cm CM
+                      [--base-key offline.yaml] [--arms a,b,...] [--iters N] [--tag T]
+        The base config is <offline-cm>'s key --base-key. Each pod must finish inside the 1 h
+        pod deadline: keep the base config's train.wall_clock_limit_s <= ~2400 s (a limit hit
+        pushes the checkpoint and the arm resumes when the Job is re-run).
 
 Cluster settings come from the environment (scripts/nrp_batch.sh sources nrp.env).
 The project's NRP rules (conditions of our A100 access) are checked on the rendered
@@ -26,7 +33,8 @@ import sys
 import yaml
 
 POD_DEADLINE_S = 3600          # RULE: 1 h per pod. Not a setting; never raise it.
-STAGES = ('prep', 'retrain', 'proxy-eval')
+STAGES = ('prep', 'retrain', 'proxy-eval', 'map-ablation')
+ABLATION_ARMS = 'baseline,flatten,prune,flatten_prune,flatten_prune_depth'
 
 
 def env(name: str) -> str:
@@ -37,7 +45,8 @@ def env(name: str) -> str:
 
 
 def job_name(stage: str, run_id: str) -> str:
-    short = {'prep': 'prep', 'retrain': 'retrain', 'proxy-eval': 'proxyeval'}[stage]
+    short = {'prep': 'prep', 'retrain': 'retrain', 'proxy-eval': 'proxyeval',
+             'map-ablation': 'mapabl'}[stage]
     name = re.sub(r'[^a-z0-9-]', '-', f'gs-{short}-{run_id}'.lower())[:63]
     return name.rstrip('-')
 
@@ -55,6 +64,13 @@ def build(stage: str, a) -> dict:
     elif stage == 'retrain':
         args = ['retrain', '--config', '/config/offline/offline.yaml', '--run', a.run_id,
                 '--heldout', a.heldout, '--seed-from-env', 'JOB_COMPLETION_INDEX', *common_args]
+        cpu, mem = env('NRP_CPU'), env('NRP_MEMORY')
+    elif stage == 'map-ablation':
+        args = ['map-ablation', '--base', f'/config/offline/{a.base_key}', '--run', a.run_id,
+                '--arms', a.arms, '--arm-index-from-env', 'JOB_COMPLETION_INDEX',
+                '--tag', a.tag or a.run_id, *common_args]
+        if a.iters:
+            args += ['--iters', str(a.iters)]
         cpu, mem = env('NRP_CPU'), env('NRP_MEMORY')
     else:
         args = ['proxy-eval', '--config', '/config/onboard/onboard.yaml', '--run', a.run_id,
@@ -105,6 +121,10 @@ def build(stage: str, a) -> dict:
     }
     if stage == 'retrain':
         spec.update({'completionMode': 'Indexed', 'completions': a.seeds, 'parallelism': a.seeds})
+    elif stage == 'map-ablation':
+        n = len([x for x in a.arms.split(',') if x.strip()])
+        spec.update({'completionMode': 'Indexed', 'completions': n,
+                     'parallelism': min(n, a.parallelism or n)})
     return {
         'apiVersion': 'batch/v1', 'kind': 'Job',
         'metadata': {'name': name, 'labels': {'app': 'gs-explore', 'stage': stage},
@@ -165,12 +185,17 @@ def main(argv=None) -> int:
     ap.add_argument('--offline-cm')
     ap.add_argument('--onboard-cm')
     ap.add_argument('--file', help="check: an existing manifest to rule-check")
+    ap.add_argument('--arms', default=ABLATION_ARMS, help='map-ablation: comma-separated arms')
+    ap.add_argument('--iters', type=int, default=None, help='map-ablation: override train.iters')
+    ap.add_argument('--base-key', default='offline.yaml', help="map-ablation: base config's key in --offline-cm")
+    ap.add_argument('--tag', default=None, help='map-ablation: results under ablation/<tag>/ (default: run id)')
+    ap.add_argument('--parallelism', type=int, default=None, help='map-ablation: pods at once (default: all arms)')
     a = ap.parse_args(argv)
     if a.stage == 'check':
         docs = [d for d in yaml.safe_load_all(open(a.file)) if d]
     else:
         need = {'prep': ('run_id', 'bag', 'arm', 'session'), 'retrain': ('run_id', 'heldout'),
-                'proxy-eval': ('run_id',)}[a.stage] + ('offline_cm', 'onboard_cm')
+                'proxy-eval': ('run_id',), 'map-ablation': ('run_id',)}[a.stage] + ('offline_cm', 'onboard_cm')
         missing = [n for n in need if not getattr(a, n)]
         if missing:
             ap.error(f'{a.stage} needs ' + ', '.join('--' + m.replace('_', '-') for m in missing))

@@ -1,24 +1,6 @@
-# Launch Scripts & Troubleshooting Reference
+# Startup & Troubleshooting Reference
 
-The scripts in [`scripts/`](../scripts) replace the old `stage1_start.sh`. Each one brings up exactly what one test needs, writes a log per component to `/tmp/rover/` (override with `LOG_DIR`), and stops everything on Ctrl+C or when teleop quits. See [ros2_testing.md](ros2_testing.md) for what to verify in each test.
-
-## Scripts
-
-| Script | Runs on | Starts |
-|--------|---------|--------|
-| `build.sh {onboard\|offboard} [--all] [--clean]` | either | `colcon build` with the Livox driver workarounds |
-| `sensors.sh [--lidar\|--oakd]` | rover | Livox Mid-360, OAK-D Pro (RGB-D + IMU) |
-| `teleop.sh [--joy]` | rover | VESC stack + keyboard teleop (`--joy`: Logitech F710 gamepad) |
-| `teleop_slam.sh [--offboard-slam] [--headless] [--rviz] [--joy]` | rover | sensors + VESC + scan relay + EKF + slam_toolbox (unless `--offboard-slam`) + keyboard teleop (`--joy`: F710 gamepad) |
-| `teleop_glim.sh [--joy] [--record] [--cpu] [--headless]` | rover | LiDAR + VESC + GLIM 3D LiDAR-inertial mapping + keyboard teleop (`--joy`: F710). Ctrl+C waits for GLIM to save its map to `maps/custom/glim_<date>_<time>/`; `--record` also runs `record.sh --no-images` |
-| `explore.sh [--offboard-slam] [--auto-start] [--rviz]` | rover | sensors + VESC + scan relay + EKF + slam_toolbox (unless `--offboard-slam`) + full Nav2 stack + `cmd_vel_to_ackermann_node` + frontier_explorer. No GPU machine needed |
-| `offboard.sh slam [--rviz]` | GPU machine | slam_toolbox (opt-in off-board SLAM; config read from `robot_slam`, no build needed) |
-
-Everything runs on the Jetson by default. Opt-in pairing: `teleop_slam.sh --offboard-slam` or `explore.sh --offboard-slam` ↔ `offboard.sh slam`.
-
-Environment overrides (all scripts): `VESC_PORT` (default `/dev/vesc`, else `/dev/ttyACM0`), `LIVOX_IP` (default `192.168.1.124`), `ROS_DISTRO_NAME` (default `$ROS_DISTRO`, else `jazzy`), `LOG_DIR` (default `/tmp/rover`).
-
-Both machines must use the same `ROS_DOMAIN_ID`. The scripts print the one in use.
+What happens when the launch scripts start the stack, where their logs go, and how to diagnose the usual failures. For what each script does and where to run it, see [scripts.md](scripts.md); for what to verify in each test, see [ros2_testing.md](ros2_testing.md).
 
 ## Prerequisites
 

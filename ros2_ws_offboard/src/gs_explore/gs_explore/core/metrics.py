@@ -156,3 +156,47 @@ def auc(times: Sequence[float], values: Sequence[float], horizon: float) -> floa
     t, v = np.clip(t[order], 0, horizon), v[order]
     edges = np.append(t, horizon)
     return float(np.sum(v * np.diff(edges)) / horizon)
+
+
+# ── Geometry against the LiDAR map (eval-map) ─────────────────────────────────
+
+def geometry_metrics(pred: np.ndarray, ref: np.ndarray,
+                     thresholds: Sequence[float] = (0.05, 0.10)) -> dict:
+    """Point-set geometry of `pred` (e.g. opaque Gaussian means) against `ref` (LiDAR), in m.
+
+    accuracy      mean distance pred -> nearest ref   (low = nothing off the surfaces)
+    completeness  mean distance ref -> nearest pred   (low = every surface reconstructed)
+    chamfer       (accuracy + completeness) / 2
+    precision@t   share of pred within t of ref; recall@t share of ref within t of pred;
+    fscore@t      their harmonic mean. Thresholds in meters, keys in cm (e.g. fscore_5cm).
+    """
+    from scipy.spatial import cKDTree
+
+    pred = np.asarray(pred, dtype=np.float64).reshape(-1, 3)
+    ref = np.asarray(ref, dtype=np.float64).reshape(-1, 3)
+    out = {'num_pred': int(len(pred)), 'num_ref': int(len(ref))}
+    if len(pred) == 0 or len(ref) == 0:
+        return {**out, 'accuracy_m': None, 'completeness_m': None, 'chamfer_m': None,
+                **{f'{k}_{round(t * 100)}cm': None for t in thresholds
+                   for k in ('precision', 'recall', 'fscore')}}
+    d_pr, _ = cKDTree(ref).query(pred, k=1)
+    d_rp, _ = cKDTree(pred).query(ref, k=1)
+    out.update(accuracy_m=float(d_pr.mean()), completeness_m=float(d_rp.mean()),
+               accuracy_median_m=float(np.median(d_pr)),
+               completeness_median_m=float(np.median(d_rp)))
+    out['chamfer_m'] = 0.5 * (out['accuracy_m'] + out['completeness_m'])
+    for t in thresholds:
+        p, r = float(np.mean(d_pr < t)), float(np.mean(d_rp < t))
+        cm = round(t * 100)
+        out[f'precision_{cm}cm'], out[f'recall_{cm}cm'] = p, r
+        out[f'fscore_{cm}cm'] = 2 * p * r / (p + r) if p + r > 0 else 0.0
+    return out
+
+
+def depth_errors(pred: np.ndarray, gt: np.ndarray) -> dict:
+    """AbsRel and RMSE of paired depths (meters; only pixels both maps call valid)."""
+    pred, gt = np.asarray(pred, np.float64), np.asarray(gt, np.float64)
+    if len(gt) == 0:
+        return {'abs_rel': None, 'rmse_m': None, 'num_pixels': 0}
+    return {'abs_rel': float(np.mean(np.abs(pred - gt) / gt)),
+            'rmse_m': float(np.sqrt(np.mean((pred - gt) ** 2))), 'num_pixels': int(len(gt))}

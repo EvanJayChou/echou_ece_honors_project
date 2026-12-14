@@ -1,0 +1,63 @@
+# rover-calib: koide3/direct_visual_lidar_calibration for the OAK-D ↔ Mid-360
+# extrinsic (scripts/calib_lidar_cam.sh). Upstream publishes amd64-only images,
+# so this builds it from source following upstream's docker/jazzy/Dockerfile,
+# with GTSAM and Iridescence built here too (upstream takes GTSAM from
+# koide3/gtsam_docker, which is also amd64). No CUDA: the tool runs on the CPU,
+# and its viewer uses Mesa software OpenGL, on the host's X display or Xvfb.
+#
+#   docker build -f docker/Dockerfile.calib -t rover-calib:jazzy docker/
+#
+# On the Orin Nano the build takes roughly 1–2 h (GTSAM dominates). JOBS limits
+# parallel compiles; above 4, GTSAM can run the Jetson out of memory.
+FROM ros:jazzy-ros-base
+
+ARG JOBS=3
+ARG GTSAM_REF=4.2
+ARG CERES_REF=e47a42c2957951c9fafcca9995d9927e15557069
+ARG IRIDESCENCE_REF=master
+ARG DVLC_REF=main
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        git cmake build-essential pkg-config \
+        libboost-all-dev libeigen3-dev libomp-dev libfmt-dev \
+        libglm-dev libglfw3-dev libpng-dev libjpeg-dev \
+        libgoogle-glog-dev libgflags-dev libatlas-base-dev libsuitesparse-dev \
+        libpcl-dev libopencv-dev \
+        ros-jazzy-pcl-ros ros-jazzy-cv-bridge ros-jazzy-rosbag2-cpp \
+        ros-jazzy-rosbag2-storage-mcap ros-jazzy-rosbag2-compression-zstd \
+        libgl1-mesa-dri libglx-mesa0 mesa-utils xvfb xauth \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /tmp/build
+RUN git clone https://github.com/borglab/gtsam.git && cd gtsam && git checkout "${GTSAM_REF}" && \
+    cmake -B build -DCMAKE_BUILD_TYPE=Release -DGTSAM_BUILD_EXAMPLES_ALWAYS=OFF \
+        -DGTSAM_BUILD_TESTS=OFF -DGTSAM_WITH_TBB=OFF -DGTSAM_BUILD_WITH_MARCH_NATIVE=OFF \
+        -DGTSAM_USE_SYSTEM_EIGEN=ON -DGTSAM_BUILD_PYTHON=OFF -DGTSAM_BUILD_UNSTABLE=ON && \
+    cmake --build build -j"${JOBS}" && cmake --install build && cd .. && rm -rf gtsam && \
+    ldconfig && test -e /usr/local/lib/libgtsam_unstable.so  # dvlc's FindGTSAM needs gtsam + gtsam_unstable
+
+RUN git clone --recurse-submodules https://github.com/ceres-solver/ceres-solver.git && \
+    cd ceres-solver && git checkout "${CERES_REF}" && git submodule update --init --recursive && \
+    cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_EXAMPLES=OFF -DBUILD_TESTING=OFF -DUSE_CUDA=OFF && \
+    cmake --build build -j"${JOBS}" && cmake --install build && cd .. && rm -rf ceres-solver
+
+RUN git clone --recursive https://github.com/koide3/iridescence.git && cd iridescence && \
+    git checkout "${IRIDESCENCE_REF}" && git submodule update --init --recursive && \
+    cmake -B build -DCMAKE_BUILD_TYPE=Release && \
+    cmake --build build -j"${JOBS}" && cmake --install build && cd .. && rm -rf iridescence && ldconfig
+
+# Workspace under /opt, not /root, so the tools run as the host user (--user).
+RUN mkdir -p /opt/dvlc_ws/src && cd /opt/dvlc_ws/src && \
+    git clone --recursive https://github.com/koide3/direct_visual_lidar_calibration.git && \
+    cd direct_visual_lidar_calibration && git checkout "${DVLC_REF}" && \
+    git submodule update --init --recursive && git rev-parse HEAD > /opt/dvlc_ws/DVLC_COMMIT && \
+    cd /opt/dvlc_ws && . /opt/ros/jazzy/setup.sh && \
+    MAKEFLAGS="-j${JOBS}" colcon build --cmake-args -DCMAKE_BUILD_TYPE=Release && \
+    rm -rf build log
+
+ENV LIBGL_ALWAYS_SOFTWARE=1
+RUN printf '#!/bin/bash\nset -e\nsource /opt/ros/jazzy/setup.bash\nsource /opt/dvlc_ws/install/setup.bash\nexec "$@"\n' \
+        > /calib_entrypoint.sh && chmod a+rx /calib_entrypoint.sh
+ENTRYPOINT ["/calib_entrypoint.sh"]
+CMD ["bash"]
